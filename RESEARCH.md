@@ -85,3 +85,15 @@ and a high heuristic score do not establish a profitable signal.
 - Settlement/token analytics: https://docs.polymarket.com/market-data/public-analytics
 - Stream sequencing and reconnect guidance: https://docs.polymarket.com/market-data/realtime-data
 - Martin et al., *Optimal probabilistic forecasts: When do they work?* (2022), https://doi.org/10.1016/j.ijforecast.2021.05.008
+
+## v0.6 streaming research
+
+A numbered public market-feed snapshot anchors each asset's order book.
+Contiguous deltas are applied independently per outcome. Snapshot/epoch gaps,
+missing sequence, source timestamp regression, and reported best-price
+mismatches invalidate that book until a fresh snapshot is received. The
+collector captures fresh observed state, not every wire event; it does not
+use reconstructed books for fills. Comparisons across invalidation/resync
+segments are excluded. See the official stream sequence/recovery guidance
+linked above. High resubscription rates indicate data-integrity limitations
+that require investigation rather than weakening checks.

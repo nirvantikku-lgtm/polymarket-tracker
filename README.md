@@ -217,3 +217,37 @@ python3 -m unittest discover -s tests -v
 ```
 
 MIT License.
+
+## v0.6: Optional real-time research and resilient hosting
+
+Install the optional streaming transport only if using the public stream:
+```bash
+python -m pip install -r requirements-stream.txt
+python main.py paper stream --limit 60 --stream-assets 12 --stream-seconds 120 --sample-seconds 3
+python main.py paper stream-report --json
+python main.py paper health --json
+python main.py paper backup --out backup-2026-12-27.sqlite3
+```
+
+The stream requires numbered snapshots, validates per-asset publisher epoch,
+sequence and reported best prices, invalidates on gaps/inconsistency, and
+rate-limits resubscriptions. Stale/empty/crossed books are not sampled. Reports
+compare microprice vs persistence of midpoint at 15s/1m/5m using actual later
+quotes, one first matched pair per distinct event. They are no-stake forecasts,
+not simulated trade returns. REST remains authoritative for simulated fills.
+
+For a host with Docker Compose installed:
+```bash
+docker compose up -d --build
+docker compose --profile stream up -d --build
+docker compose logs -f paper
+docker compose exec paper python main.py paper health --db /data/paper.sqlite3 --file /data/paper_log.jsonl
+docker compose stop
+```
+The named volume persists across ordinary restarts. Never use `down --volumes`
+unless you intend to delete the ledger. The streaming service refreshes its
+fixed cohort at each 15-minute process restart. Health checks report stale
+data; Docker's restart policy restarts processes on exit, not merely on an
+unhealthy status. Monitor disk usage and save periodic verified backups. The
+container uses a non-root user, and no wallet/credentials are required.
+Docker deployment files are provided, not verified against a running host.

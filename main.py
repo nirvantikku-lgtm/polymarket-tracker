@@ -611,10 +611,33 @@ def paper_command(args):
     api = PublicData(fetch)
     path = args.db or (str(Path(args.file).with_suffix(".sqlite3")) if args.file!=PAPER_DEFAULT else DEFAULT_DB)
     with Ledger(path) as ledger:
+        if args.action=="health":
+            from operations import health_report
+            result=health_report(ledger)
+            print(json.dumps(result,indent=2))
+            if args.require_fresh and result[args.require_fresh]["status"]!="healthy":
+                raise SystemExit(2)
+            return
+        if args.action=="backup":
+            from operations import backup_database
+            if not args.out: raise ValueError("paper backup requires --out destination.sqlite3")
+            print(json.dumps(backup_database(ledger,args.out),indent=2))
+            return
         migration=ledger.import_legacy(args.file)
         if migration["invalid"]:
             print(f"Skipped {migration['invalid']} invalid legacy records",file=sys.stderr)
         ledger.expire_pending()
+        if args.action=="stream":
+            from stream import capture, choose_assets
+            if not 1<=args.stream_assets<=100: raise ValueError("--stream-assets must be 1 to 100")
+            assets=choose_assets(top_markets(args.limit),args.stream_assets,time.time())
+            result=capture(ledger,assets,args.stream_seconds,args.sample_seconds)
+            print(json.dumps(result,indent=2))
+            return
+        if args.action=="stream-report":
+            from stream import evaluate_stream
+            print(json.dumps(evaluate_stream(ledger,args.stream_run),indent=2))
+            return
         if args.action=="run":
             run_paper_loop(ledger,api,args)
             return
@@ -784,7 +807,7 @@ def main(argv=None):
     ln.add_argument("--db",help="optional SQLite ledger for observed delayed-quote replay")
     ln.add_argument("--json",action="store_true"); ln.add_argument("--csv",action="store_true"); ln.add_argument("--out")
     pp = sub.add_parser("paper",help="Paper-trade log: log picks, evaluate markouts/calibration")
-    pp.add_argument("action",choices=["log","run","list","evaluate","sample","settle","report","performance","validate","forecast","export"])
+    pp.add_argument("action",choices=["log","run","list","evaluate","sample","settle","report","performance","validate","forecast","stream","stream-report","health","backup","export"])
     pp.add_argument("--file",default=PAPER_DEFAULT); pp.add_argument("--bankroll",type=float,default=100.0)
     pp.add_argument("--limit",type=int,default=50); pp.add_argument("--json",action="store_true")
     pp.add_argument("--db",help="SQLite paper ledger (default paper.sqlite3)")
@@ -794,6 +817,11 @@ def main(argv=None):
     pp.add_argument("--interval-seconds",type=int,default=60,help="paper run target cadence (15–3600, default 60)")
     pp.add_argument("--cycles",type=int,help="paper run finite cycles; default continuous until stopped")
     pp.add_argument("--max-candidates",type=int,default=3,help="paper run maximum distinct candidate events per cycle")
+    pp.add_argument("--stream-seconds",type=int,default=120,help="bounded public WebSocket capture duration")
+    pp.add_argument("--stream-assets",type=int,default=12,help="max distinct events in fixed stream sample")
+    pp.add_argument("--sample-seconds",type=int,default=5,help="stream research sampling interval")
+    pp.add_argument("--stream-run",type=int,help="stream report run ID; defaults to latest")
+    pp.add_argument("--require-fresh",choices=["scan","stream"],help="health exits nonzero for stale data")
     cp = add("coverage","Audit field completeness for sampled active markets"); cp.set_defaults(limit=200)
     args = p.parse_args(argv)
     try:

@@ -1,0 +1,37 @@
+# Local or VPS deployment ONLY; nothing accesses a wallet or order endpoint.
+# The named volume is persistent on the host. Do not run down --volumes without
+# a verified backup; this would delete the research history.
+services:
+  paper:
+    build: .
+    image: polymarket-paper:local
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","main.py","paper","run","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--limit","200","--max-candidates","5","--interval-seconds","60"]
+    healthcheck:
+      test: ["CMD","python","main.py","paper","health","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--require-fresh","scan"]
+      interval: 60s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+  stream:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["stream"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","main.py","paper","stream","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--limit","60","--stream-assets","12","--stream-seconds","900","--sample-seconds","5"]
+    healthcheck:
+      test: ["CMD","python","main.py","paper","health","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--require-fresh","stream"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  paper-data:
