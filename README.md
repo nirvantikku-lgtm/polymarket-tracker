@@ -365,3 +365,42 @@ allowed after the target latency. The separate journal records failed
 and interrupted stages. Opportunity-run spans describe observed samples,
 not continuous executable availability. No order calls, wallet, merge,
 settlement, cross-market or negative-risk conversion are performed.
+
+## v0.11: Smart Money wallet scoring research
+
+Opt-in separate public-data diagnostic, not a funded paper account or live
+trading bot. Scores observed wallets on measurable, copyable, realized-only
+criteria with FIFO cost-basis accounting:
+
+- **Net ROI / edge after fees**: uses market fee schedules when supplied and
+  an explicit labeled flat taker fee fallback (`--fee-bps`, default `100` bps)
+  otherwise.
+- **Statistical confidence & shrinkage**: requires `--min-trades` (default 10)
+  and `--min-conditions` (default 3 distinct markets) before ranking. Applies
+  Empirical Bayes shrinkage toward 0% ROI (`n / (n + 10)`) and a 95% Wilson
+  lower bound on condition-level win rate.
+- **Consistency & recency**: penalizes concentration via normalized HHI across
+  conditions, tracks active/positive UTC days, weights resolved conditions with
+  exponential decay (30-day half-life), and flags wallets inactive for >90 days.
+- **Drawdown & risk**: tracks realized equity-curve max drawdown separately
+  from unsettled/open exposure (`unsettled_notional` and `open_risk_ratio`).
+- **Copyability penalty**: penalizes extreme prices (`<5¢` or `>95¢`), modeled
+  latency adverse drift (`--latency`, default `5s` at `0.002`/min), and live
+  order-book depth/slippage when book checks are supplied.
+- **Survivorship & settlement discipline**: retains all observed wallets
+  (including losers, `insufficient_sample`, and `unverified`), excludes
+  unsettled positions, fractional payouts, and unmatched pre-sample sells from
+  realized ROI, and labels leaderboard-sourced discovery as inherently
+  survivorship-biased.
+
+```bash
+docker compose --profile stream --profile lab --profile arb --profile smart-money up -d --build
+docker compose logs --tail 10 smart-money
+docker compose exec smart-money python smart_money.py report --db /data/smart-money.sqlite3
+```
+
+To run locally:
+```bash
+python3 smart_money.py run --limit 50 --trades-limit 500 --min-trades 10 --min-conditions 3 --copy-notional 25 --latency 5 --interval 60
+python3 smart_money.py report --db smart-money.sqlite3
+```

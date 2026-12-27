@@ -37,6 +37,16 @@ services:
     command: ["python","arb_lab.py","run","--db","/data/arb-lab.sqlite3","--limit","300","--conditions","24","--latency","5","--interval","60"]
     security_opt:
       - no-new-privileges:true
+  smart-money:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["smart-money"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","smart_money.py","run","--db","/data/smart-money.sqlite3","--limit","50","--trades-limit","500","--min-trades","10","--min-conditions","3","--copy-notional","25","--latency","5","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
   stream:
     image: polymarket-paper:local
     build: .
