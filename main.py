@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Polymarket Tracker v0.2 - live, read-only. No trading, not financial advice."""
+"""Polymarket Tracker v0.3 - live, read-only. No trading, not financial advice."""
 import argparse, csv, io, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,7 +143,9 @@ def score_market(m, trades=None, now=None):
     return {"question": m.get("question"), "slug": m.get("slug"), "side": side, "side_index": side_idx,
             "entry_price": round(entry, 4), "yes_price": round(y, 4), "score": round(sum(comp.values()), 1),
             "components": comp, "reasons": reasons, "volume24hr": vol, "liquidity": liq,
-            "spread": spread, "change_1h": ch, "end_date": m.get("endDate")}
+            "spread": spread, "change_1h": ch, "end_date": m.get("endDate"),
+            "has_rules": bool(m.get("description") or ((m.get("events") or [{}])[0].get("description") if m.get("events") else None)),
+            "resolution_source": ((m.get("events") or [{}])[0].get("resolutionSource") if m.get("events") else m.get("resolutionSource"))}
 
 def pick_candidate(markets, trades=None, bankroll=100.0, now=None):
     """ONE highest-scoring candidate, or None. Stake capped at 2% of bankroll,
@@ -155,6 +157,8 @@ def pick_candidate(markets, trades=None, bankroll=100.0, now=None):
     pct = round(2.0 * best["score"] / 100, 2)  # % of bankroll, hard cap 2%
     stake = round(bankroll * pct / 100, 2)
     entry = best["entry_price"]
+    best["ev"] = ev_gates(best)
+    if best["ev"]["decision"] == "NO_TRADE": pct, stake = 0.0, 0.0
     best.update({"bankroll": bankroll, "stake_pct": pct, "max_stake_pct": 2.0,
                  "max_stake": round(bankroll * 0.02, 2), "stake": stake,
                  "shares": round(stake / entry, 2) if entry else 0,
@@ -168,16 +172,245 @@ def format_pick(p):
     if not p:
         return ("No eligible candidate right now (all filtered: extreme price <5%/>95%, "
                 "stale, or thin volume/liquidity). No trade is a valid pick.\n" + PICK_DISCLAIMER)
-    lines = [f"PICK (heuristic only): {p['side']} @ {p['entry_price']:.2f}  -  {p['question']}",
+    ev = p.get("ev", {})
+    if ev.get("decision") == "NO_TRADE":
+        return "\n".join([f"NO TRADE - best candidate failed gates: {', '.join(ev.get('failed_gates',[]))}",
+            f"Best candidate was: {p['side']} @ {p['entry_price']:.2f} - {p['question']} (score {p['score']}/100)",
+            f"Conservative model prob {ev.get('model_prob_conservative')} vs entry {p['entry_price']} = EV {ev.get('ev_per_dollar',0)*100:+.1f}% per $ after costs",
+            "Gates: " + ", ".join(f"{k}={'PASS' if v else 'FAIL'}" for k,v in ev.get("gates",{}).items()),
+            "No signal is a valid signal. Log it with: python3 main.py paper log", PICK_DISCLAIMER])
+    lines = [f"PICK (heuristic only, gates passed): {p['side']} @ {p['entry_price']:.2f}  -  {p['question']}",
              f"Score {p['score']}/100  components: " + ", ".join(f"{k} {v}" for k, v in p["components"].items()),
              f"Stake: ${p['stake']:.2f} = {p['stake_pct']}% of ${p['bankroll']:.2f} bankroll "
              f"(hard cap 2% = ${p['max_stake']:.2f})  ~{p['shares']} shares",
              f"Entry: only at <= {min(p['entry_price'] + 0.02, 0.97):.2f} live ask; do not chase above that.",
              f"Exit: take profit at {p['take_profit_price']:.2f} (+10pts) or stop at {p['stop_price']:.2f} (-7pts), "
              "whichever first; re-evaluate within 1h, exit if momentum reverses >=5pts against you or spread >0.05.",
+             f"Conservative model prob {ev.get('model_prob_conservative')} vs entry {p['entry_price']} = EV {ev.get('ev_per_dollar',0)*100:+.1f}% per $ after costs; all gates PASS",
              "Reasons:"] + [f"  - {r}" for r in p["reasons"]] + \
             [f"Scanned {p['candidates_scanned']} markets, {p['candidates_eligible']} eligible.", PICK_DISCLAIMER]
     return "\n".join(lines)
+
+# --- v0.3: measurement first, conservative gates, arb/liquidity/lanes/paper ---
+import math
+from collections import Counter, defaultdict
+
+def _f(v, default=0.0):
+    try: return float(v)
+    except (TypeError, ValueError): return default
+
+def top_events(limit=50):
+    q = urllib.parse.urlencode({"active":"true","closed":"false","order":"volume24hr","ascending":"false","limit":limit})
+    return fetch(f"{GAMMA}/events?{q}")
+
+def market_by_slug(slug):
+    q = urllib.parse.urlencode({"slug": slug})
+    d = fetch(f"{GAMMA}/markets?{q}")
+    return d[0] if isinstance(d, list) and d else None
+
+def microstructure(m):
+    """Deterministic microstructure features (no model, just measurement)."""
+    y = yes_price(m); bid, ask = m.get("bestBid"), m.get("bestAsk")
+    bid = _f(bid, None) if bid is not None else None
+    ask = _f(ask, None) if ask is not None else None
+    spread = _f(m.get("spread"), (ask-bid) if bid is not None and ask is not None else 0)
+    liq = _f(m.get("liquidityNum") or m.get("liquidity")); vol = _f(m.get("volume24hr"))
+    upd = parse_dt(m.get("updatedAt"))
+    age_min = round((datetime.now(timezone.utc)-upd).total_seconds()/60, 1) if upd else None
+    return {"mid": round((bid+ask)/2,4) if bid is not None and ask is not None else y,
+            "best_bid": bid, "best_ask": ask, "spread": round(spread,4),
+            "spread_bps_of_price": round(spread/y*10000) if y else None,
+            "liquidity": liq, "volume24hr": vol,
+            "volume_liquidity_ratio": round(vol/liq,3) if liq else None,
+            "competitive": m.get("competitive"), "updated_age_min": age_min,
+            "last_trade_price": m.get("lastTradePrice"),
+            "neglected_score": neglected_score(m)}
+
+def neglected_score(m):
+    """frostikk idea: coverage of neglected markets. High = liquid but ignored:
+    decent liquidity, low turnover, wide-ish spread, stale updates. 0-100."""
+    liq = _f(m.get("liquidityNum") or m.get("liquidity")); vol = _f(m.get("volume24hr"))
+    spread = _f(m.get("spread"))
+    liq_pts = 35*min(math.log10(liq+1)/6, 1) if liq else 0          # $1M liq -> full
+    turnover = vol/liq if liq else 99
+    quiet_pts = 35*max(0.0, 1-min(turnover,3)/3)                      # vol<<liq -> quiet
+    spread_pts = 20*min(spread/0.05, 1) if spread else 0             # wide = possibly stale
+    upd = parse_dt(m.get("updatedAt"))
+    age_h = (datetime.now(timezone.utc)-upd).total_seconds()/3600 if upd else 0
+    stale_pts = 10*min(age_h/6, 1)
+    return round(liq_pts+quiet_pts+spread_pts+stale_pts, 1)
+
+def liquidity_scan(markets, min_liquidity=10000):
+    rows = []
+    for m in markets:
+        ms = microstructure(m)
+        if ms["liquidity"] < min_liquidity or yes_price(m) is None: continue
+        rows.append({"question": m.get("question"), "slug": m.get("slug"),
+                     "yes_pct": round(yes_price(m)*100,2), **ms,
+                     "change_1h": m.get("oneHourPriceChange"), "end_date": m.get("endDate")})
+    return sorted(rows, key=lambda r: -r["neglected_score"])
+
+def arb_scan(events, min_edge=0.005, fee_buffer=0.01):
+    """pm_decoded idea: negRisk multi-outcome groups. Buy-all-Yes arb if
+    sum(bestAsk) < 1; sell-all if sum(bestBid) > 1. Edges shown gross and
+    after a fee/slippage buffer. Leg risk + incomplete outcome sets can
+    erase this; augmented negRisk ('Other' may appear) is flagged."""
+    out = []
+    for e in events:
+        ms = [m for m in e.get("markets",[]) if m.get("negRisk") and not m.get("closed")]
+        if len(ms) < 3: continue
+        legs, sum_ask, sum_bid, ok = [], 0.0, 0.0, True
+        for m in ms:
+            y = yes_price(m)
+            if y is None or m.get("bestAsk") is None or m.get("bestBid") is None:
+                ok = False; ask = bid = 0.0  # incomplete book: mid-price fallback would fake an arb
+            else:
+                ask, bid = _f(m.get("bestAsk")), _f(m.get("bestBid"))
+            sum_ask += ask; sum_bid += bid
+            legs.append({"outcome": m.get("groupItemTitle") or m.get("question"),
+                         "yes": y, "best_bid": m.get("bestBid"), "best_ask": m.get("bestAsk"),
+                         "liquidity": _f(m.get("liquidityNum") or m.get("liquidity"))})
+        if not ok: continue
+        buy_edge, sell_edge = 1-sum_ask, sum_bid-1
+        best = max(buy_edge, sell_edge)
+        if best < min_edge: continue
+        out.append({"event": e.get("title"), "slug": e.get("slug"), "legs": legs,
+                    "n_legs": len(legs), "sum_ask": round(sum_ask,4), "sum_bid": round(sum_bid,4),
+                    "buy_all_edge": round(buy_edge,4), "sell_all_edge": round(sell_edge,4),
+                    "edge_after_buffer": round(best-fee_buffer,4),
+                    "direction": "buy_all_yes" if buy_edge >= sell_edge else "sell_all_yes",
+                    "min_leg_liquidity": min(l["liquidity"] for l in legs),
+                    "neg_risk_augmented": bool(e.get("negRiskAugmented")),
+                    "warning": "gross edge only; leg/execution risk, fees, slippage and possibly incomplete outcome set can erase it"})
+    return sorted(out, key=lambda r: -r["edge_after_buffer"])
+
+CATEGORY_KEYWORDS = [
+    ("sports", ["nfl","nba","mlb","nhl","soccer","premier league","champions league","win on","vs.","spread:","o/u","ufc","tennis","golf","f1","grand prix","world cup","super bowl","playoffs"]),
+    ("politics", ["election","president","senate","congress","governor","nominee","trump","biden","vote","poll","prime minister","parliament"]),
+    ("crypto", ["bitcoin","ethereum","btc","eth","solana","crypto","token","xrp","doge"]),
+    ("economy", ["fed ","fomc","interest rate","inflation","cpi","gdp","recession","unemployment","tariff","jobs report"]),
+    ("tech_ai", ["openai","chatgpt","google","apple","tesla","nvidia","ai model","gpt","iphone","spacex"]),
+    ("weather", ["temperature","hurricane","rain","snow","weather","heat"]),
+    ("culture", ["oscar","grammy","movie","album","song","celebrity","tiktok","youtube"]),
+]
+def classify_category(text):
+    t = (text or "").lower()
+    for cat, kws in CATEGORY_KEYWORDS:
+        if any(k in t for k in kws): return cat
+    return "other"
+
+def wallet_trades(wallet, limit=500):
+    d = fetch(f"{DATA}/v2/trades?limit={limit}&user={urllib.parse.quote(wallet)}")
+    rows = d.get("data", d) if isinstance(d, dict) else d
+    for r in rows: r["notional_usd"] = _f(r.get("size"))*_f(r.get("price"))
+    return rows
+
+def lane_stats(trades, min_usd=5000, max_price=0.85, delay_minutes=5, adverse_pts_per_min=0.002):
+    """zettelkasten lane copier, paper only: category stats + copy-eligible
+    filter (>=min_usd, price<=max_price, one bet per game/event, BUY only).
+    Copy-delay simulator: assumes adverse move of adverse_pts_per_min per
+    minute of delay (an assumption to stress-test, not measured fills)."""
+    cats = defaultdict(lambda: {"trades":0,"notional":0.0,"buys":0,"price_sum":0.0,"copy_eligible":0})
+    seen_games, eligible = set(), []
+    for t in sorted(trades, key=lambda x: x.get("timestamp") or 0):
+        cat = classify_category((t.get("title") or "")+" "+(t.get("slug") or "")+" "+(t.get("event_slug") or ""))
+        c = cats[cat]; c["trades"] += 1; c["notional"] += _f(t.get("notional_usd"))
+        c["buys"] += 1 if str(t.get("side","")).upper()=="BUY" else 0
+        c["price_sum"] += _f(t.get("price"))
+        game = t.get("event_slug") or t.get("slug") or t.get("title")
+        if (str(t.get("side","")).upper()=="BUY" and _f(t.get("notional_usd"))>=min_usd
+                and _f(t.get("price"))<=max_price and game not in seen_games):
+            seen_games.add(game); c["copy_eligible"] += 1
+            copy_price = min(_f(t.get("price")) + adverse_pts_per_min*delay_minutes, 0.99)
+            eligible.append({"category":cat,"title":t.get("title"),"outcome":t.get("outcome"),
+                "price":t.get("price"),"notional_usd":round(_f(t.get("notional_usd")),2),
+                "sim_copy_price_after_delay":round(copy_price,4),
+                "sim_edge_decay_pts":round((copy_price-_f(t.get("price")))*100,2),
+                "wallet":t.get("proxy_wallet"),"name":t.get("name") or t.get("pseudonym")})
+    summary = [{"category":k,"trades":v["trades"],"notional":round(v["notional"],2),
+                "buy_pct":round(100*v["buys"]/v["trades"],1) if v["trades"] else 0,
+                "avg_price":round(v["price_sum"]/v["trades"],3) if v["trades"] else None,
+                "copy_eligible":v["copy_eligible"]} for k,v in cats.items()]
+    return {"categories":sorted(summary,key=lambda r:-r["notional"]),
+            "copy_eligible_trades":eligible,
+            "filters":{"min_usd":min_usd,"max_price":max_price,"one_per_game":True,"buys_only":True},
+            "delay_simulation":{"delay_minutes":delay_minutes,"adverse_pts_per_min":adverse_pts_per_min,
+                "note":"assumed adverse drift, not measured fills; real copy fills are usually worse"},
+            "note":"Paper only. Category PnL is NOT shown: trade history alone does not prove a lane is profitable (need resolved positions). Selection bias warning: picking the best wallet/category after the fact inflates backtests."}
+
+def ev_gates(p):
+    """pick v2: conservative model prob + EV + deterministic gates/rules audit.
+    Model edge = 50% shrinkage of momentum + whale alignment, minus half-spread
+    and 1pt cost buffer. Gates must ALL pass or output is NO TRADE."""
+    entry, ch = p["entry_price"], p.get("change_1h") or 0
+    whale_pts = 0.02*(p["components"].get("whale_flow",0)/10)
+    raw_edge = abs(ch)*0.5 + whale_pts
+    costs = (p.get("spread") or 0.02)/2 + 0.01
+    model = min(max(entry + raw_edge - costs, 0.01), 0.99)
+    ev_per_dollar = model/entry - 1 if entry else -1
+    gates = {
+        "score>=60": p["score"] >= 60,
+        "ev>=3pct_after_costs": ev_per_dollar >= 0.03,
+        "spread<=0.03": (p.get("spread") is not None and p["spread"] <= 0.03),
+        "liquidity>=50000": p.get("liquidity",0) >= 50_000,
+        "volume24hr>=100000": p.get("volume24hr",0) >= 100_000,
+        "no_chasing_abs_1h_move<=15pts": abs(ch) <= 0.15,
+        "entry_10_to_85c": 0.10 <= entry <= 0.85,
+        "rules_fields_present": bool(p.get("has_rules")),
+    }
+    return {"model_prob_conservative":round(model,4),"raw_edge_pts":round(raw_edge*100,2),
+            "cost_buffer_pts":round(costs*100,2),"ev_per_dollar":round(ev_per_dollar,4),
+            "gates":gates,"failed_gates":[k for k,v in gates.items() if not v],
+            "decision":"TRADE_CANDIDATE" if all(gates.values()) else "NO_TRADE"}
+
+# --- paper trading log (measurement/logging first) ---
+PAPER_DEFAULT = "paper_log.jsonl"
+def paper_log(pick, path=PAPER_DEFAULT, now=None):
+    rec = {"logged_at":(now or datetime.now(timezone.utc)).isoformat(),
+           "decision":(pick or {}).get("ev",{}).get("decision","NO_TRADE") if pick else "NO_TRADE",
+           "pick":pick}
+    with open(path,"a") as f: f.write(json.dumps(rec)+"\n")
+    return rec
+
+def paper_read(path=PAPER_DEFAULT):
+    p = Path(path)
+    if not p.exists(): return []
+    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+
+def paper_evaluate(records, fetch_market=market_by_slug):
+    """Markouts/CLV proxy: current Yes/No price vs logged entry. Resolved if
+    price >=0.99 or <=0.01. Calibration: model prob vs realized (resolved only)."""
+    rows, calib = [], defaultdict(lambda: {"n":0,"model_sum":0.0,"wins":0})
+    for r in records:
+        pk = r.get("pick")
+        if not pk or r.get("decision") != "TRADE_CANDIDATE":
+            rows.append({"logged_at":r.get("logged_at"),"decision":r.get("decision"),"status":"no_trade_logged"}); continue
+        try: m = fetch_market(pk["slug"])
+        except Exception: m = None
+        if not m:
+            rows.append({"logged_at":r.get("logged_at"),"slug":pk.get("slug"),"status":"market_not_found"}); continue
+        prices = parse_prices(m)
+        try: cur = float(prices[pk.get("side_index",0)])
+        except (IndexError,TypeError,ValueError): cur = None
+        if cur is None:
+            rows.append({"logged_at":r.get("logged_at"),"slug":pk.get("slug"),"status":"no_price"}); continue
+        resolved = cur >= 0.99 or cur <= 0.01
+        won = cur >= 0.99
+        bucket = f"{int(pk['ev']['model_prob_conservative']*10)*10}-{int(pk['ev']['model_prob_conservative']*10)*10+10}%"
+        if resolved:
+            c = calib[bucket]; c["n"] += 1; c["model_sum"] += pk["ev"]["model_prob_conservative"]; c["wins"] += 1 if won else 0
+        rows.append({"logged_at":r.get("logged_at"),"question":pk.get("question"),"side":pk.get("side"),
+            "entry_price":pk["entry_price"],"current_price":round(cur,4),
+            "markout_pts":round((cur-pk["entry_price"])*100,2),
+            "clv_proxy_pts":round((cur-pk["entry_price"])*100,2),
+            "pnl_per_share_if_exit_now":round(cur-pk["entry_price"],4),
+            "status":"resolved_won" if won else "resolved_lost" if resolved else "open",
+            "model_prob":pk["ev"]["model_prob_conservative"]})
+    calibration = [{"bucket":k,"n":v["n"],"avg_model_prob":round(v["model_sum"]/v["n"],3),
+                    "realized_win_rate":round(v["wins"]/v["n"],3)} for k,v in sorted(calib.items()) if v["n"]]
+    return {"rows":rows,"calibration":calibration,
+            "note":"CLV here is a markout proxy vs current price, not true closing-line value. Small samples prove nothing; log >=100 paper picks before trusting calibration."}
+
 
 def normalize_markets(rows):
     return [{"question":m.get("question"),"slug":m.get("slug"),"yes_pct":round(yes_price(m)*100,2) if yes_price(m) is not None else None,
@@ -267,6 +500,21 @@ def main(argv=None):
     pk.add_argument("--bankroll",type=float,default=100.0,help="bankroll in USD (default 100)")
     pk.add_argument("--limit",type=int,default=50,help="markets to scan (default 50)")
     pk.add_argument("--json",action="store_true")
+    ab = add("arb","NegRisk multi-outcome arb scan (gross edge, leg risk)")
+    ab.set_defaults(limit=50); ab.add_argument("--min-edge",type=float,default=0.005); ab.add_argument("--fee-buffer",type=float,default=0.01)
+    lq = add("liquidity","Neglected-market liquidity scanner"); lq.set_defaults(limit=200); lq.add_argument("--min-liquidity",type=float,default=10000)
+    ln = sub.add_parser("lanes",help="Wallet/category lane stats + copy-delay sim (paper only)")
+    ln.add_argument("--wallet",help="proxy wallet 0x... (default: recent trades overall)")
+    ln.add_argument("--category",default="overall",help="leaderboard category to pick top wallet if --top")
+    ln.add_argument("--top",action="store_true",help="use #1 leaderboard wallet for --category/--period")
+    ln.add_argument("--period",choices=["day","week","month","all"],default="month")
+    ln.add_argument("--limit",type=int,default=500); ln.add_argument("--min-usd",type=float,default=5000)
+    ln.add_argument("--max-price",type=float,default=0.85); ln.add_argument("--delay-minutes",type=float,default=5)
+    ln.add_argument("--json",action="store_true"); ln.add_argument("--csv",action="store_true"); ln.add_argument("--out")
+    pp = sub.add_parser("paper",help="Paper-trade log: log picks, evaluate markouts/calibration")
+    pp.add_argument("action",choices=["log","list","evaluate"])
+    pp.add_argument("--file",default=PAPER_DEFAULT); pp.add_argument("--bankroll",type=float,default=100.0)
+    pp.add_argument("--limit",type=int,default=50); pp.add_argument("--json",action="store_true")
     args = p.parse_args(argv)
     try:
         if args.cmd in ("markets","signals","summary"):
@@ -294,6 +542,61 @@ def main(argv=None):
             except Exception: trades = []  # whale flow optional
             p = pick_candidate(rows, trades, args.bankroll)
             print(json.dumps(p,indent=2) if args.json else format_pick(p))
+        elif args.cmd == "arb":
+            rows = arb_scan(top_events(args.limit), args.min_edge, args.fee_buffer)
+            if args.json or args.csv or args.out: export(rows,"csv" if args.csv else "json",args.out); return 0
+            if not rows: print("No negRisk arb >= min-edge in scanned events. Efficient is normal.")
+            for r in rows:
+                print(f"{r['direction']} edge_after_buffer {r['edge_after_buffer']*100:+.2f}%  sum_ask {r['sum_ask']} sum_bid {r['sum_bid']}  {r['n_legs']} legs  min_leg_liq {fmt_money(r['min_leg_liquidity'])}  {r['event']}" + ("  [AUGMENTED negRisk: outcome set may grow]" if r["neg_risk_augmented"] else ""))
+                for l in r["legs"]: print(f"    {l['outcome']}: yes {l['yes']} bid {l['best_bid']} ask {l['best_ask']}")
+            print("Gross edges only. Leg/execution risk, fees and slippage can erase them. "+DISCLAIMER)
+        elif args.cmd == "liquidity":
+            rows = liquidity_scan(top_markets(args.limit), args.min_liquidity)
+            if args.json or args.csv or args.out: export(rows,"csv" if args.csv else "json",args.out); return 0
+            for i,r in enumerate(rows,1):
+                print(f"{i}. neglected {r['neglected_score']}/100  {r['question']} Yes {r['yes_pct']}% liq {fmt_money(r['liquidity'])} vol24h {fmt_money(r['volume24hr'])} vol/liq {r['volume_liquidity_ratio']} spread {r['spread']} age {r['updated_age_min']}m")
+            print("Neglected = liquid but quiet/wide/stale. Neglected is not the same as mispriced. "+DISCLAIMER)
+        elif args.cmd == "lanes":
+            wallet = args.wallet
+            if args.top and not wallet:
+                lb = leaderboard(1,args.period,"PNL",args.category)
+                wallet = lb[0].get("user_id") if lb else None
+                print(f"Top {args.category}/{args.period} wallet: {lb[0].get('user_name') if lb else '?'} {wallet}")
+            trades = wallet_trades(wallet,args.limit) if wallet else recent_trades(args.limit,0)
+            result = lane_stats(trades,args.min_usd,args.max_price,args.delay_minutes)
+            if args.json or args.out: export(result,"json",args.out); return 0
+            if args.csv: export(result["categories"],"csv",args.out); return 0
+            print(f"Lane stats from {len(trades)} trades" + (f" wallet {wallet}" if wallet else " (recent overall)"))
+            for c in result["categories"]:
+                print(f"  {c['category']}: {c['trades']} trades, notional {fmt_money(c['notional'])}, buy {c['buy_pct']}%, avg price {c['avg_price']}, copy-eligible {c['copy_eligible']}")
+            print(f"Copy-eligible (BUY >={fmt_money(args.min_usd)}, <={args.max_price}, one per game): {len(result['copy_eligible_trades'])}")
+            for t in result["copy_eligible_trades"][:10]:
+                print(f"  {fmt_money(t['notional_usd'])} {t['outcome']} @ {t['price']} -> sim copy @ {t['sim_copy_price_after_delay']} after {args.delay_minutes}min delay  [{t['category']}] {t['title']}")
+            print(result["delay_simulation"]["note"]); print(result["note"]); print(DISCLAIMER)
+        elif args.cmd == "paper":
+            if args.action == "log":
+                if args.bankroll <= 0: print("Error: --bankroll must be > 0",file=sys.stderr); return 2
+                rows = top_markets(args.limit)
+                try: trades = recent_trades(100,500)
+                except Exception: trades = []
+                pick = pick_candidate(rows,trades,args.bankroll)
+                rec = paper_log(pick,args.file)
+                print(format_pick(pick)); print(f"Logged {rec['decision']} to {args.file} (paper only, no trade placed)")
+            elif args.action == "list":
+                recs = paper_read(args.file)
+                if args.json: print(json.dumps(recs,indent=2))
+                elif not recs: print(f"No paper records in {args.file}. Run: python3 main.py paper log")
+                else:
+                    for r in recs:
+                        pk = r.get("pick") or {}
+                        print(f"{r.get('logged_at')} {r.get('decision')} {pk.get('side','')} {pk.get('question','')} entry {pk.get('entry_price','')}")
+            else:
+                result = paper_evaluate(paper_read(args.file))
+                if args.json: print(json.dumps(result,indent=2)); return 0
+                if not result["rows"]: print(f"No paper records in {args.file}. Run: python3 main.py paper log")
+                for r in result["rows"]: print(r)
+                for c in result["calibration"]: print(f"calibration {c['bucket']}: n={c['n']} model {c['avg_model_prob']} realized {c['realized_win_rate']}")
+                print(result["note"]); print(DISCLAIMER)
         elif args.cmd == "watch":
             cfg = load_config(args.config)
             watch(args.limit, args.interval or cfg["interval_seconds"], args.threshold if args.threshold is not None else cfg["move_threshold_pts"], args.iterations, cfg["watchlist"])
