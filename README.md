@@ -251,3 +251,27 @@ data; Docker's restart policy restarts processes on exit, not merely on an
 unhealthy status. Monitor disk usage and save periodic verified backups. The
 container uses a non-root user, and no wallet/credentials are required.
 Docker deployment files are provided, not verified against a running host.
+
+## v0.7: Recorded execution replay and external probability benchmark
+
+```bash
+python main.py paper replay --stream-run 1 --replay-latency 5 --replay-horizon 15 --json
+python main.py paper odds-compare --odds-file odds.csv --odds-max-age 120 --json
+```
+
+Replay uses recorded chronological quotes, one first signal per event, a
+$2 independent-event notional budget, and fee stresses of 0/100/200 bps.
+Missing exits remain unpriced; closed-only performance is not portfolio ROI.
+The external comparison freezes no-stake forecasts for verified identical
+two-way markets using fresh paired decimal odds from at least three declared
+distinct ownership/feed groups. No external odds provider is bundled.
+
+Use these CSV headers (one real paired quote per row):
+```csv
+condition_id,asset_id,opposing_asset_id,rules_hash,bookmaker,bookmaker_group,source_at,observed_at,decimal_odds_a,decimal_odds_b,match_verified
+```
+Asset order must match the audited market outcome order; use UTC timestamps
+or epoch seconds and the exact audited rules hash. Set match_verified=true
+only after manually verifying settlement terms, time, line, push/void
+treatment and event identity. Group shared feed/ownership sources together.
+Do not substitute synthetic data for live odds.

@@ -97,3 +97,23 @@ use reconstructed books for fills. Comparisons across invalidation/resync
 segments are excluded. See the official stream sequence/recovery guidance
 linked above. High resubscription rates indicate data-integrity limitations
 that require investigation rather than weakening checks.
+
+## v0.7 execution replay and external benchmark
+
+The replay is a diagnostic, not an independent trained model: it compares
+first qualifying quote control against fixed bid-depth imbalance >= 0.60.
+Entry uses the first later quote after latency; the exit clock starts at that
+entry, with no interpolation, same-segment only, full quoted-depth liquidation.
+Orders exceeding the signal ask by more than one cent are rejected. Report
+non-entry and missing-exit categories, with unpriced exposure separately.
+Fee/minimum-order stress assumptions are not verified historical fees or
+actual fills. Small captured cohorts cannot establish edge.
+
+For external two-way decimal odds, compute q_i=1/odds_i and normalize by
+q_a+q_b. The power method solves q_a^k+q_b^k=1; compare both methods.
+Freeze the median of at least three fresh declared source groups; reject
+overround outside 0–20%, group dispersion >10 percentage points, identity
+mismatches and stale/future timestamps. This is a shadow probability
+benchmark, not a trading signal. Group independence and exact settlement
+matching require operator audit. See Clarke et al. (2017), "Adjusting
+Bookmaker's Odds to Allow for Overround", doi:10.11648/j.ajss.20170506.12.

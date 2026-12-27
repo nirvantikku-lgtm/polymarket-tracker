@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Polymarket Tracker v0.4 - live, read-only. No trading, not financial advice."""
+"""Polymarket Tracker v0.7 - live, read-only. No trading, not financial advice."""
 import argparse, csv, io, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -627,6 +627,15 @@ def paper_command(args):
         if migration["invalid"]:
             print(f"Skipped {migration['invalid']} invalid legacy records",file=sys.stderr)
         ledger.expire_pending()
+        if args.action=="replay":
+            from replay import replay_run
+            print(json.dumps(replay_run(ledger,args.stream_run,args.replay_latency,args.replay_horizon,args.replay_budget,args.fee_bps),indent=2))
+            return
+        if args.action=="odds-compare":
+            from odds import read_quotes,compare_external
+            if not args.odds_file: raise ValueError("odds-compare requires --odds-file with real timestamped quotes")
+            print(json.dumps(compare_external(ledger,api,top_markets(args.limit),read_quotes(args.odds_file),args.odds_max_age),indent=2))
+            return
         if args.action=="stream":
             from stream import capture, choose_assets
             if not 1<=args.stream_assets<=100: raise ValueError("--stream-assets must be 1 to 100")
@@ -807,7 +816,7 @@ def main(argv=None):
     ln.add_argument("--db",help="optional SQLite ledger for observed delayed-quote replay")
     ln.add_argument("--json",action="store_true"); ln.add_argument("--csv",action="store_true"); ln.add_argument("--out")
     pp = sub.add_parser("paper",help="Paper-trade log: log picks, evaluate markouts/calibration")
-    pp.add_argument("action",choices=["log","run","list","evaluate","sample","settle","report","performance","validate","forecast","stream","stream-report","health","backup","export"])
+    pp.add_argument("action",choices=["log","run","list","evaluate","sample","settle","report","performance","validate","forecast","stream","stream-report","health","backup","replay","odds-compare","export"])
     pp.add_argument("--file",default=PAPER_DEFAULT); pp.add_argument("--bankroll",type=float,default=100.0)
     pp.add_argument("--limit",type=int,default=50); pp.add_argument("--json",action="store_true")
     pp.add_argument("--db",help="SQLite paper ledger (default paper.sqlite3)")
@@ -822,6 +831,11 @@ def main(argv=None):
     pp.add_argument("--sample-seconds",type=int,default=5,help="stream research sampling interval")
     pp.add_argument("--stream-run",type=int,help="stream report run ID; defaults to latest")
     pp.add_argument("--require-fresh",choices=["scan","stream"],help="health exits nonzero for stale data")
+    pp.add_argument("--replay-latency",type=int,default=5)
+    pp.add_argument("--replay-horizon",type=int,default=15)
+    pp.add_argument("--replay-budget",type=float,default=2)
+    pp.add_argument("--odds-file",help="CSV of externally observed paired decimal odds")
+    pp.add_argument("--odds-max-age",type=int,default=120)
     cp = add("coverage","Audit field completeness for sampled active markets"); cp.set_defaults(limit=200)
     args = p.parse_args(argv)
     try:
