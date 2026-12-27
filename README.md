@@ -294,3 +294,40 @@ coverage, and 14 observed UTC days is required before reporting positive
 research evidence. A day-block bootstrap is exploratory, not proof of
 independence or profitability. Do not restart or rename a strategy to
 discard disappointing results.
+
+## v0.9: Higher-activity paper research lab
+
+The original conservative service is unchanged. Many active markets report a
+$5 minimum notional, which cannot be filled with a $100 account capped at 2%
+($2). The optional lab instead uses three **independent $500 virtual
+accounts**, targets $6 including fees (1.2%), and enforces the existing 2%
+per-fill/10% aggregate caps. It never submits an exchange order.
+
+```bash
+docker compose --profile stream --profile lab up -d --build
+docker compose logs --tail 10 lab
+docker compose exec lab python lab.py report --directory /data/lab
+```
+
+From a local Python shell:
+```bash
+python lab.py run --directory lab-data --limit 300 --interval 60
+python lab.py report --directory lab-data
+```
+
+| Profile | Minimum modeled net EV |
+|---|---:|
+| Moderate momentum | 1.5% |
+| Experimental momentum | 0.5% |
+| No-edge control | None; market midpoint probability |
+
+The control fixes side using a hash of event identity; it intentionally has
+no positive-edge claim. Momentum profiles use the same untrained short-term
+price change hypothesis on fresh data. All require exact identity/rule fields,
+live two-sided books, spread <=3 points, known fee schedule and minimum order
+constraints, later quotes after latency, and available cash. Event samples
+are rotated; each account can fill each event only once. Open positions count
+against exposure; P&L is realized only upon verified settlement. These are
+different sampling policies, not matched-event comparative performance.
+The lab is opt-in, and its databases use the existing persistent Docker
+volume in a separate subdirectory. The conservative ledger is not moved.

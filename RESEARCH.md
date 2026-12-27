@@ -140,3 +140,28 @@ and cohort hash, and persist the final result without recomputation.
 No automatic trade promotion. Do not tune on direct database access or
 public outcomes during the study. A paper P&L study still needs separate
 fee-aware execution and verified settlement.
+
+## v0.9 parallel paper portfolio experiment
+
+Official market-details documentation identifies Gamma orderMinSize as a
+minimum USDC order notional; the public book's min_order_size is the
+minimum share quantity. Both checks are enforced. On the observed live
+sample many markets specify 5 USDC and 5 shares; the old $2 cap cannot
+meet that notional. Use $500 virtual starting equity per isolated profile,
+target 1.2% (up to $6), with the existing 2% per-fill and 10% open cost
+caps. No deposits or exchange order endpoints are involved.
+
+Moderate and experimental use fixed p = midpoint + 0.5 * abs(1h change)
+minus one point (clamped at .99), with metadata age <=180 seconds,
+absolute change 0.5–15 points and pre-entry executable fee-aware EV
+thresholds 1.5% and 0.5%; enforce thresholds again after the delayed
+quote and actual modeled fee/depth cost. This is an uncalibrated
+hypothesis, not a probability model established by data. The no-edge
+control uses midpoint probability and a deterministic event hash side,
+so may have explicitly negative modeled EV. It has broader eligibility
+than the momentum profiles and is not a matched-event comparison.
+
+Source: https://docs.polymarket.com/market-data/market-details
+and https://docs.polymarket.com/trading/place-orders (minimum order
+notional and shares respectively). Neither increased activity nor
+positive in-sample P&L proves edge.

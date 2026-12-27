@@ -13,3 +13,7 @@ config.json
 paper-live.log
 paper-live-*.log
 paper_report.csv
+
+# Parallel paper research portfolios and transient logs
+lab-data/
+paper-v*-*.log

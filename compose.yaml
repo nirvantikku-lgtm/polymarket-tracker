@@ -17,6 +17,16 @@ services:
       retries: 3
     security_opt:
       - no-new-privileges:true
+  lab:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["lab"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","lab.py","run","--directory","/data/lab","--bankroll","500","--limit","300","--max-candidates","5","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
   stream:
     image: polymarket-paper:local
     build: .

@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 from decimal import Decimal as D, ROUND_DOWN
 from pathlib import Path
+from lab_profiles import FLOORS
 from research import (MODEL_VERSION, HORIZONS, audit_market, canonical, decimal,
     epoch, fee_assumption, fingerprint, grid_price, iso, liquidation,
     simulate_buy, validate_book, book_features)
@@ -287,8 +288,12 @@ class Ledger:
                 # v0.3 heuristic probability already includes an old cost haircut;
                 # this additional fee-inclusive check is intentionally conservative.
                 effective=decimal(f["total_cost"])/decimal(f["shares"])
-                if decimal(row["probability"])/effective-1<D("0.03"):
+                floor=FLOORS.get(row["model_version"],D(".03"))
+                net_ev=decimal(row["probability"])/effective-1
+                if floor is not None and net_ev<floor:
                     raise ValueError("re-priced paper EV below gate")
+                f.update({"estimated_net_ev":str(net_ev),"ev_floor":str(floor) if floor is not None else None,
+                          "no_edge_control":row["model_version"] in FLOORS and floor is None})
                 f.update({"fee_source":fee_source,"fee_rate":rate["rate"],"fee_model":rate,"limit_price":str(limit),
                           "book_features":book_features(bids,asks),
                           "slippage_vs_signal_points":str((decimal(f["average_price"])-decimal(pick["entry_price"]))*100),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Polymarket Tracker v0.8 - live, read-only. No trading, not financial advice."""
+"""Polymarket Tracker v0.9 - live, read-only. No trading, not financial advice."""
 import argparse, csv, io, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
