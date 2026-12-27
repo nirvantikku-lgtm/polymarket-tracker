@@ -404,3 +404,35 @@ To run locally:
 python3 smart_money.py run --limit 50 --trades-limit 500 --min-trades 10 --min-conditions 3 --copy-notional 25 --latency 5 --interval 60
 python3 smart_money.py report --db smart-money.sqlite3
 ```
+
+## v0.12: Independent sportsbook odds comparison
+
+Opt-in separate public-data diagnostic (`PAPER_SPORTS_ODDS_DIAGNOSTIC`), not a
+funded paper account or live trading bot. Compares executable Polymarket order
+book asks (after spread, depth/slippage for `--notional`, and modeled fees)
+against vig-free external sportsbook consensus probabilities:
+
+- **Odds conversion & vig removal**: converts decimal, American, and fractional
+  odds, then removes vig via multiplicative normalization and power method
+  (reusing `odds.devig`) alongside Shin method comparison.
+- **Strict consensus gates**: requires `--min-books` (default `2`) fresh quotes
+  within `--max-odds-age` (default `120s`) and rejects dispersion >10 points.
+- **Matching safeguards**: normalizes team names, handles home/away swaps,
+  enforces a start-time proximity window, and rejects props/spreads/totals and
+  generic Yes/No markets.
+- **No fabrication & full logging**: reads The Odds API when `ODDS_API_KEY` is
+  set (or recorded JSON via `--odds-file`); logs `no_api_key`, `STALE_ODDS`,
+  `INSUFFICIENT_BOOKS`, `UNMATCHED`, `NON_MONEYLINE`, and `NO_EDGE` alongside
+  `EDGE` to avoid selection bias.
+
+```bash
+docker compose --profile sports-odds up -d --build --no-deps sports-odds
+docker compose logs --tail 10 sports-odds
+docker compose exec sports-odds python sports_odds.py report --db /data/sports-odds.sqlite3
+```
+
+To run locally:
+```bash
+ODDS_API_KEY=... python3 sports_odds.py run --db sports-odds.sqlite3 --limit 200 --notional 25 --min-books 2 --max-odds-age 120 --min-edge 0.02 --fee-bps 100 --interval 60
+python3 sports_odds.py report --db sports-odds.sqlite3
+```

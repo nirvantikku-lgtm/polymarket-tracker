@@ -47,6 +47,18 @@ services:
     command: ["python","smart_money.py","run","--db","/data/smart-money.sqlite3","--limit","50","--trades-limit","500","--min-trades","10","--min-conditions","3","--copy-notional","25","--latency","5","--interval","60"]
     security_opt:
       - no-new-privileges:true
+  sports-odds:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["sports-odds"]
+    restart: unless-stopped
+    environment:
+      - ODDS_API_KEY=${ODDS_API_KEY:-}
+    volumes:
+      - paper-data:/data
+    command: ["python","sports_odds.py","run","--db","/data/sports-odds.sqlite3","--limit","200","--notional","25","--min-books","2","--max-odds-age","120","--min-edge","0.02","--fee-bps","100","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
   stream:
     image: polymarket-paper:local
     build: .
