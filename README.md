@@ -50,7 +50,7 @@ stop (-7pts) / 1h re-evaluation rules, and a stake suggestion of
 > "No eligible candidate" is a valid result. Check legality/age rules, live
 > ask, fees and slippage yourself. The tool never trades.
 
-## v0.4 — measurement first, gates, no-signal allowed
+## v0.5 — measurement first, gates, no-signal allowed
 
 Design rule (from external redesign reviews): **log and measure before
 believing any signal.** Complexity without calibration is decoration.
@@ -80,15 +80,18 @@ believing any signal.** Complexity without calibration is decoration.
   **Paper only.** Trade history alone does not prove a lane is profitable;
   picking the best wallet/category after the fact is selection bias.
 
-### Paper research workflow (v0.4)
+### Paper research workflow (v0.5)
 
 ```bash
 python3 main.py coverage --limit 200 --json
 python3 main.py paper log --bankroll 100 --latency-seconds 5
+python3 main.py paper run --bankroll 100 --limit 100 --interval-seconds 60 --max-candidates 3
+# optional finite test: append --cycles 2
 python3 main.py paper sample
 python3 main.py paper settle
 python3 main.py paper report --json
 python3 main.py paper validate --json
+python3 main.py paper forecast --json   # separate no-stake forecast validation
 python3 main.py paper export --out paper_report.csv
 python3 main.py lanes --wallet 0x... --db paper.sqlite3 --json
 ```
@@ -97,17 +100,40 @@ python3 main.py lanes --wallet 0x... --db paper.sqlite3 --json
   compatibility mirror; previous JSONL files import as observations only.
   Use `--db other.sqlite3 --file other.jsonl` to isolate experiments. The
   paper bankroll is fixed at initialization; use a separate database to reset.
-- Run `paper log` periodically (e.g. every five minutes); schedule
-  `paper sample` separately at least every 15–30 seconds if API limits permit,
-  and `paper settle` periodically. No scheduler/daemon is installed by this
-  release. A five-minute poll cannot reliably measure one-minute markouts.
+- `paper run` targets one scan per minute by default, samples open positions,
+  checks explicit resolution each cycle, and logs all scored candidates and
+  blockers in `scan_runs`. It ranks only gate-passing audited candidates,
+  with up to three distinct events per cycle, fresh metadata (180 seconds),
+  and deduplicated large-trade prints from the preceding five minutes.
+  It has no overlapping cycles, bounded parallel reads, and retries with
+  backoff; long requests can make cycles slower. Use `--cycles` to stop after
+  a finite number or Ctrl+C to stop the foreground process. No permanent
+  hosted daemon is installed. A scan is not a trade; an independent settled
+  event is the validation unit. At one-minute cadence the narrow 1m markout
+  window can still be missed due to execution delay and API latency.
+- A separate shadow forecast ledger freezes at most one forecast per underlying
+  event and strategy, including no-trade outcomes. A second shadow cohort uses
+  validated live books: midpoint baseline, microprice experiment, 2-point
+  depth imbalance. Neither shadow cohort can place or simulate orders. It
+  checks final payouts in batches, measures Brier and log loss, and reports
+  paired event-bootstrap confidence intervals and chronological holdout
+  shrinkage diagnostics. See [RESEARCH.md](RESEARCH.md).
+- The multi-event cohort uses the same **uncalibrated** probability formula;
+  its different selection rules are versioned and reported separately.
+  Per-fill cap remains 2% of initial bankroll, total open cost is capped at
+  10%, and each event can have only one simulated fill per ledger. The actual
+  post-latency book spread must be <= 3 price points. No gates are relaxed
+  to force paper fills. No real orders are ever submitted.
 - Fills consume displayed ask levels at a fresh quote received after a modeled
   delay. They enforce a price ceiling, minimum order threshold, fee-inclusive
-  budget, one simultaneous position per event, and the 2% initial-bankroll
+  budget, one fill per event, and the 2% initial-bankroll
   cap. A signal with missing rules, asset identity, fresh quote, or verified
-  fee status fails closed. Fee-enabled/unknown markets require an explicitly
-  labeled flat-bps stress assumption (`--fee-bps`); it is not the actual fee
-  curve. Source and receipt times are logged. Displayed liquidity is not
+  fee status fails closed. If the market specifies a supported exponent-1
+  taker fee schedule, the simulator uses shares × rate × price × (1 − price),
+  rounded to five decimals at each displayed price level. Unknown or unsupported
+  schedules require an explicitly labeled flat-bps stress assumption (`--fee-bps`).
+  Actual matching and fee rounding can differ within an aggregated price level.
+  Source and receipt times are logged. Displayed liquidity is not
   guaranteed to fill in reality, and polling misses intermediate moves.
 - Settlement requires an explicitly resolved token with a matching identity
   and final payout. Prices at 0.99 or 0.01 do not imply resolution. +10/-7

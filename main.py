@@ -2,10 +2,11 @@
 """Polymarket Tracker v0.4 - live, read-only. No trading, not financial advice."""
 import argparse, csv, io, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from decimal import Decimal, ROUND_DOWN
 from paper import Ledger, DEFAULT_DB
-from research import PublicData, audit_market, epoch, wallet_exposure
+from research import PublicData, audit_market, epoch, wallet_exposure, validate_book, book_features
 
 GAMMA = "https://gamma-api.polymarket.com"
 DATA = "https://data-api.polymarket.com"
@@ -22,8 +23,19 @@ def fetch(url, headers=None, data=None, method=None):
         return json.loads(r.read().decode())
 
 def top_markets(limit=10):
-    q = urllib.parse.urlencode({"active":"true","closed":"false","order":"volume24hr","ascending":"false","limit":limit})
-    return fetch(f"{GAMMA}/markets?{q}")
+    if not 1<=limit<=1000: raise ValueError("market limit must be 1 to 1000")
+    rows=[]; seen=set(); offset=0
+    while offset<limit and len(rows)<limit:
+        page_size=min(100,limit-offset)
+        q=urllib.parse.urlencode({"active":"true","closed":"false","order":"volume24hr","ascending":"false","limit":page_size,"offset":offset})
+        page=fetch(f"{GAMMA}/markets?{q}")
+        if not isinstance(page,list): raise ValueError("unexpected market list response")
+        for m in page:
+            k=m.get("conditionId") or m.get("slug")
+            if k and k not in seen: rows.append(m); seen.add(k)
+        offset+=len(page)
+        if len(page)<page_size: break
+    return rows[:limit]
 
 def leaderboard(limit=10, period="month", sort_by="PNL", category="overall"):
     q = urllib.parse.urlencode({"time_period":period,"sort_by":sort_by,"category":category,"limit":limit})
@@ -160,6 +172,11 @@ def pick_candidate(markets, trades=None, bankroll=100.0, now=None):
     scored = [s for s in (score_market(m, trades, now) for m in markets) if s]
     if not scored: return None
     best = max(scored, key=lambda s: s["score"])
+    return size_candidate(best,bankroll,len(markets),len(scored))
+
+
+def size_candidate(best,bankroll,scanned,eligible):
+    best=dict(best)
     pct = round(2.0 * best["score"] / 100, 2)  # % of bankroll, hard cap 2%
     stake = float((Decimal(str(bankroll))*Decimal(str(pct))/100).quantize(Decimal(".01"),rounding=ROUND_DOWN))
     entry = best["entry_price"]
@@ -170,7 +187,7 @@ def pick_candidate(markets, trades=None, bankroll=100.0, now=None):
                  "shares": round(stake / entry, 2) if entry else 0,
                  "take_profit_price": round(min(entry + 0.10, 0.95), 4),
                  "stop_price": round(max(entry - 0.07, 0.02), 4),
-                 "candidates_scanned": len(markets), "candidates_eligible": len(scored),
+                 "candidates_scanned": scanned, "candidates_eligible": eligible,
                  "disclaimer": PICK_DISCLAIMER})
     return best
 
@@ -409,6 +426,185 @@ def coverage_report(markets, now):
             "markets":audits,"note":"Top-volume sample only; missing markets are not measured. Field audit is not legal or semantic rules verification."}
 
 
+PAPER_MULTI_STRATEGY="v0.5-multi-event-uncalibrated"
+BOOK_SHADOW_STRATEGY="v0.5-book-microprice-shadow"
+
+
+def fresh_trade_sample(trades, now, max_age=300):
+    """Only recent nonfuture, unique prints for the whale feature."""
+    from research import trade_key
+    out=[]; seen=set()
+    for trade in trades:
+        ts=epoch(trade.get("timestamp"))
+        if ts is None or not 0<=now-ts<=max_age: continue
+        key=trade_key(trade)
+        if key not in seen:
+            seen.add(key); out.append(trade)
+    return out
+
+
+def multi_candidates(markets,trades,bankroll,now,already,max_candidates):
+    """All legacy EV gates and data audit first; rank only surviving events."""
+    dt=datetime.fromtimestamp(now,timezone.utc)
+    audit=coverage_report(markets,now)
+    audits={r["slug"]:r for r in audit["markets"]}
+    qualified=[]; scores=[]
+    for m in markets:
+        scored=score_market(m,trades,dt)
+        if not scored: continue
+        p=size_candidate(scored,bankroll,len(markets),0)
+        a=audits[m.get("slug")]
+        upd=epoch(m.get("updatedAt"))
+        blockers=[]
+        if p["ev"]["decision"]!="TRADE_CANDIDATE": blockers.extend(p["ev"]["failed_gates"])
+        if not a["pass"]: blockers.extend(a["issues"])
+        if upd is None or not 0<=now-upd<=180: blockers.append("metadata older than 3 minutes")
+        if a["event_id"] in already: blockers.append("event already simulated")
+        scores.append({"pick":p,"event_id":a["event_id"],"metadata_age_seconds":now-upd if upd is not None else None,"blockers":blockers})
+        if not blockers: qualified.append((p,m,a["event_id"]))
+    ranked=sorted(qualified,key=lambda x:(x[0]["score"],x[0]["ev"]["ev_per_dollar"]),reverse=True)
+    selected=[]; seen=set()
+    for p,m,event in ranked:
+        if event in seen: continue
+        p["candidates_eligible"]=len(qualified)
+        selected.append((p,m))
+        seen.add(event)
+        if len(selected)>=max_candidates: break
+    return selected,audit,scores,len(qualified)
+
+
+def capture_book_forecasts(ledger,api,markets,audit,max_events=30):
+    """Fresh-book microprice experiment; never promotes a forecast to a trade.
+    Market metadata can be old even when its CLOB quote is fresh. The shadow
+    track uses only the current validated quote, not stale momentum features."""
+    existing=ledger.forecast_events(BOOK_SHADOW_STRATEGY)
+    audits={a["slug"]:a for a in audit["markets"]}
+    chosen=[]; seen=set(existing)
+    for m in markets:
+        a=audits.get(m.get("slug"))
+        if not a or not a["pass"] or a["event_id"] in seen: continue
+        seen.add(a["event_id"]); chosen.append((m,a))
+        if len(chosen)>=max_events: break
+    if not chosen: return {"requested":0,"validated":0,"added":0,"errors":[]}
+    try:
+        books=api.books([a["asset_ids"][0] for _,a in chosen])
+        at=time.time()
+    except Exception as exc:
+        return {"requested":len(chosen),"validated":0,"added":0,"errors":[str(exc)]}
+    items=[]; errors=[]
+    for m,a in chosen:
+        asset=a["asset_ids"][0]
+        try:
+            raw=books[asset]; bids,asks=validate_book(raw,asset,a["condition_id"],at)
+            f=book_features(bids,asks)
+            if Decimal(f["spread"])>Decimal(".03"): raise ValueError("wide book spread")
+            p={"slug":m["slug"],"question":m.get("question"),"side_index":0,"side":a["outcomes"][0],
+               "entry_price":float(f["mid"]),"ev":{"model_prob_conservative":float(f["microprice"])},
+               "book_features":f,"quote_timestamp":raw["timestamp"],"quote_received_at":at}
+            items.append((p,a)); ledger.remember_book({"asset_id":asset,"condition_id":a["condition_id"]},raw,at)
+        except Exception as exc:
+            errors.append({"slug":m.get("slug"),"reason":str(exc)})
+    return {"requested":len(chosen),"validated":len(items),
+            "added":ledger.add_forecasts(BOOK_SHADOW_STRATEGY,at,items),"errors":errors}
+
+
+def execute_paper_cycle(ledger,api,args):
+    """Network reads parallelized; writes and capital checks remain transactional."""
+    start=time.time()
+    ledger.expire_pending(start)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fm=pool.submit(top_markets,args.limit); ft=pool.submit(recent_trades,100,500)
+        markets=fm.result()
+        try:
+            trades=ft.result(); whale_ok=True
+        except Exception:
+            trades=[]; whale_ok=False
+    now=time.time()
+    before=len(trades); trades=fresh_trade_sample(trades,now)
+    picks,audit,scores,eligible=multi_candidates(markets,trades,args.bankroll,now,
+        ledger.previously_filled_events(),args.max_candidates)
+    audit_by_slug={a["slug"]:a for a in audit["markets"]}
+    # Use volume ordering, NOT signal score, for the first shadow example.
+    # Forecasts from rejected signals are retained as a separate no-stake cohort.
+    shadow=[]
+    for row in sorted(scores,key=lambda r:r["pick"]["volume24hr"],reverse=True):
+        p=row["pick"]; a=audit_by_slug.get(p["slug"])
+        if a and a["pass"] and row["metadata_age_seconds"] is not None and 0<=row["metadata_age_seconds"]<=180:
+            shadow.append((p,a))
+    frozen=ledger.add_forecasts(PAPER_MULTI_STRATEGY,now,shadow)
+    results=[]; pending=[]
+    for pick,market in picks:
+        rec,created=ledger.record(pick,now,market,strategy=PAPER_MULTI_STRATEGY,slot_seconds=60)
+        results.append({"id":rec["id"],"created":created,"status":rec["status"],"reason":rec["reason"],"question":pick["question"]})
+        if created and rec["status"]=="pending":
+            try:
+                delay=float(market.get("secondsDelay") or 0)
+                if not math.isfinite(delay) or not 0<=delay<=60: raise ValueError("unsupported market delay")
+                pending.append((len(results)-1,pick,rec,max(delay,args.latency_seconds)))
+            except Exception as exc:
+                rec=ledger.reject(rec["id"],str(exc)); results[-1].update(status=rec["status"],reason=rec["reason"])
+    if not picks:
+        # Every scan remains persisted separately even if the signal slot deduplicates.
+        rec,created=ledger.record(None,now,strategy=PAPER_MULTI_STRATEGY,slot_seconds=60)
+        results.append({"id":rec["id"],"created":created,"status":rec["status"],"reason":"no distinct event cleared every gate","question":None})
+    def quote(item):
+        idx,pick,rec,latency=item
+        time.sleep(max(0,now+latency-time.time()))
+        market=market_by_slug(pick["slug"])
+        if not market: raise ValueError("market missing at fill time")
+        book=api.book(rec["asset_id"])
+        return market,book,time.time()
+    with ThreadPoolExecutor(max_workers=min(4,max(1,len(pending)))) as pool:
+        futures=[pool.submit(quote,item) for item in pending]
+        for item,future in zip(pending,futures):
+            idx,pick,rec,latency=item
+            try:
+                market,book,at=future.result()
+                rec=ledger.fill(rec["id"],market,book,at,latency,args.fee_bps)
+            except Exception as exc:
+                rec=ledger.reject(rec["id"],f"simulation failed: {exc}")
+            results[idx].update(status=rec["status"],reason=rec["reason"],fill=json.loads(rec["fill"]) if rec["fill"] else None)
+    # Markout first, then settle. No inferred payouts and no backfill.
+    sampling=ledger.sample(api)
+    settlement=ledger.settle(api)
+    book_shadow=capture_book_forecasts(ledger,api,markets,audit)
+    shadow_settlement=ledger.settle_forecasts(api)
+    end=time.time()
+    summary={"started_at":datetime.fromtimestamp(start,timezone.utc).isoformat(),
+        "elapsed_seconds":round(end-start,2),"scanned":len(markets),"audit_pass":audit["passed"],
+        "gate_eligible":eligible,"selected":len(picks),"blockers":dict(Counter(b for row in scores for b in row["blockers"])),"fresh_whale_prints":len(trades),
+        "raw_whale_prints":before,"whale_source_ok":whale_ok,
+        "new_simulated_fills":sum(r["created"] and r["status"]=="filled" for r in results),
+        "results":results,"sample":sampling,"settlement":settlement,"new_frozen_forecasts":frozen,"book_shadow":book_shadow,"forecast_settlement":shadow_settlement,
+        "available_cash":str(ledger.cash()),"open_cost":str(ledger.open_cost())}
+    summary["scan_id"]=ledger.record_scan(start,end,PAPER_MULTI_STRATEGY,"ok",summary,
+        {"audit":audit,"scores":scores,"mode":"PAPER_ONLY"})
+    return summary
+
+
+def run_paper_loop(ledger,api,args,clock=time.monotonic,sleep=time.sleep):
+    if not 15<=args.interval_seconds<=3600: raise ValueError("--interval-seconds must be 15 to 3600")
+    if not 1<=args.max_candidates<=10: raise ValueError("--max-candidates must be 1 to 10")
+    if args.cycles is not None and args.cycles<1: raise ValueError("--cycles must be positive")
+    ledger.init_account(args.bankroll)
+    cycle=0; failures=0
+    while args.cycles is None or cycle<args.cycles:
+        tick=clock(); start=time.time(); cycle+=1
+        try:
+            summary=execute_paper_cycle(ledger,api,args); failures=0
+        except Exception as exc:
+            failures+=1
+            summary={"error":str(exc),"consecutive_errors":failures,"mode":"PAPER_ONLY"}
+            summary["scan_id"]=ledger.record_scan(start,time.time(),PAPER_MULTI_STRATEGY,"error",summary,{})
+        summary["cycle"]=cycle
+        print(json.dumps(summary,separators=(",",":")),flush=True)
+        if args.cycles is not None and cycle>=args.cycles: break
+        # No overlapping cycles, no catch-up bursts. Back off consecutive errors.
+        wait=max(0,args.interval_seconds-(clock()-tick))
+        if failures: wait=max(wait,min(300,args.interval_seconds*2**min(failures,5)))
+        sleep(wait)
+
+
 def paper_command(args):
     if not math.isfinite(args.latency_seconds) or not 0<=args.latency_seconds<=60:
         raise ValueError("--latency-seconds must be 0 to 60")
@@ -419,6 +615,9 @@ def paper_command(args):
         if migration["invalid"]:
             print(f"Skipped {migration['invalid']} invalid legacy records",file=sys.stderr)
         ledger.expire_pending()
+        if args.action=="run":
+            run_paper_loop(ledger,api,args)
+            return
         if args.action=="log":
             ledger.init_account(args.bankroll)
             rows=top_markets(args.limit)
@@ -470,6 +669,8 @@ def paper_command(args):
             if not args.out: raise ValueError("paper export requires --out FILE.csv")
             ledger.export_csv(args.out)
             result={"exported":args.out}
+        elif args.action=="forecast":
+            result=ledger.forecast_report()
         elif args.action=="validate":
             result=ledger.validate()
         elif args.action=="list":
@@ -583,13 +784,16 @@ def main(argv=None):
     ln.add_argument("--db",help="optional SQLite ledger for observed delayed-quote replay")
     ln.add_argument("--json",action="store_true"); ln.add_argument("--csv",action="store_true"); ln.add_argument("--out")
     pp = sub.add_parser("paper",help="Paper-trade log: log picks, evaluate markouts/calibration")
-    pp.add_argument("action",choices=["log","list","evaluate","sample","settle","report","performance","validate","export"])
+    pp.add_argument("action",choices=["log","run","list","evaluate","sample","settle","report","performance","validate","forecast","export"])
     pp.add_argument("--file",default=PAPER_DEFAULT); pp.add_argument("--bankroll",type=float,default=100.0)
     pp.add_argument("--limit",type=int,default=50); pp.add_argument("--json",action="store_true")
     pp.add_argument("--db",help="SQLite paper ledger (default paper.sqlite3)")
     pp.add_argument("--latency-seconds",type=float,default=5)
     pp.add_argument("--fee-bps",type=float,help="explicit flat fee assumption for simulation, not an exchange fee quote")
     pp.add_argument("--out",help="CSV output file for paper export")
+    pp.add_argument("--interval-seconds",type=int,default=60,help="paper run target cadence (15–3600, default 60)")
+    pp.add_argument("--cycles",type=int,help="paper run finite cycles; default continuous until stopped")
+    pp.add_argument("--max-candidates",type=int,default=3,help="paper run maximum distinct candidate events per cycle")
     cp = add("coverage","Audit field completeness for sampled active markets"); cp.set_defaults(limit=200)
     args = p.parse_args(argv)
     try:

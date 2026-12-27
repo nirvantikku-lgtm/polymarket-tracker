@@ -153,38 +153,73 @@ def validate_book(book, asset, condition, received_at, max_age=30):
 
 
 def fee_assumption(market, override_bps=None):
-    """Do not invent the exchange fee curve. Require explicit stress assumption
-    for fee-enabled/unknown markets; explicit disabled means zero."""
+    """Read the market's documented taker curve; never guess absent parameters."""
     if override_bps is not None:
-        bps = decimal(override_bps)
-        if bps < 0 or bps > 10000:
-            raise ValueError("fee bps must be between 0 and 10000")
-        return bps / 10000, "user-specified flat notional fee assumption"
+        bps=decimal(override_bps)
+        if not 0<=bps<=10000: raise ValueError("fee bps must be between 0 and 10000")
+        return {"kind":"flat","rate":str(bps/10000)}, "user-specified flat notional fee assumption"
     if market.get("feesEnabled") is False:
-        return D(0), "market metadata explicitly reports fees disabled"
+        return {"kind":"flat","rate":"0"}, "market metadata explicitly reports fees disabled"
+    schedule=market.get("feeSchedule")
+    if market.get("feesEnabled") is True and isinstance(schedule,dict):
+        try:
+            rate=decimal(schedule["rate"])
+            if not 0<=rate<=1 or decimal(schedule["exponent"])!=1 or schedule.get("takerOnly") is not True:
+                raise ValueError("unsupported fee curve")
+            return {"kind":"curve","rate":str(rate)}, "Gamma feeSchedule / documented taker fee curve"
+        except (KeyError,ValueError,TypeError):
+            pass
     raise ValueError("fee schedule not verified: supply --fee-bps for a labeled simulation assumption")
 
 
+def fee_unit(price,model):
+    """USD fee per share; curve is C*rate*p*(1-p), exponent 1 only."""
+    if isinstance(model,dict):
+        rate=decimal(model["rate"]); kind=model["kind"]
+    else:
+        rate=decimal(model); kind="flat"
+    if not 0<=rate<=1: raise ValueError("invalid fee rate")
+    if kind=="curve": return rate*price*(1-price)
+    if kind=="flat": return rate*price
+    raise ValueError("unknown fee model")
+
+
+def fee_amount(price,quantity,model):
+    fee=quantity*fee_unit(price,model)
+    if isinstance(model,dict) and model["kind"]=="curve":
+        # Orders at an aggregated level may represent multiple actual matches.
+        return fee.quantize(D(".00001"),rounding=ROUND_HALF_UP)
+    return fee
+
+
+def book_features(bids,asks):
+    bid,ask=bids[0][0],asks[0][0]
+    bid_qty=sum(q for p,q in bids if p>=bid-D(".02"))
+    ask_qty=sum(q for p,q in asks if p<=ask+D(".02"))
+    total=bid_qty+ask_qty
+    micro=(ask*bids[0][1]+bid*asks[0][1])/(bids[0][1]+asks[0][1])
+    return {"bid":str(bid),"ask":str(ask),"spread":str(ask-bid),"mid":str((bid+ask)/2),
+            "microprice":str(micro),"depth_2pt_bid_shares":str(bid_qty),
+            "depth_2pt_ask_shares":str(ask_qty),"depth_imbalance":str((bid_qty-ask_qty)/total)}
+
+
 def simulate_buy(book, budget, fee_rate, limit_price, min_notional=0, min_shares=0):
-    """Consume displayed asks after latency; never assume a midpoint fill.
-    Uses conservative two-decimal share units, fee-inclusive budget and partial fills."""
-    remaining, rate, limit = decimal(budget), decimal(fee_rate), decimal(limit_price)
-    if remaining <= 0 or rate < 0 or not 0 < limit < 1:
+    """Consume displayed asks after latency; never assume a midpoint fill."""
+    remaining, limit = decimal(budget), decimal(limit_price)
+    if remaining <= 0 or not 0 < limit < 1:
         raise ValueError("invalid fill constraints")
     shares = notional = fees = D(0)
     fills = []
     for p,q in levels(book, "asks"):
-        if p > limit:
-            break
-        qty = min(q, remaining / (p * (1+rate))).quantize(SHARE_STEP, rounding=ROUND_DOWN)
-        if qty <= 0:
-            continue
-        cost, fee = p*qty, p*qty*rate
-        shares += qty
-        notional += cost
-        fees += fee
+        if p > limit: break
+        qty = min(q, remaining / (p+fee_unit(p,fee_rate))).quantize(SHARE_STEP, rounding=ROUND_DOWN)
+        while qty>0 and p*qty+fee_amount(p,qty,fee_rate)>remaining:
+            qty-=SHARE_STEP
+        if qty <= 0: continue
+        cost, fee = p*qty, fee_amount(p,qty,fee_rate)
+        shares += qty; notional += cost; fees += fee
         remaining -= cost+fee
-        fills.append({"price": str(p), "shares": str(qty)})
+        fills.append({"price": str(p), "shares": str(qty),"fee":str(fee)})
     if not shares or notional < decimal(min_notional) or shares < decimal(min_shares):
         raise ValueError("no executable paper fill within price/depth/minimum order limits")
     return {"shares": str(shares), "notional": str(notional), "fees": str(fees),
@@ -193,29 +228,50 @@ def simulate_buy(book, budget, fee_rate, limit_price, min_notional=0, min_shares
 
 
 def liquidation(book, shares, rate):
-    qty = decimal(shares)
-    rate = decimal(rate)
-    remain, proceeds = qty, D(0)
-    for p, q in levels(book, "bids"):
-        take = min(remain,q)
-        proceeds += p*take
-        remain -= take
-        if remain <= 0:
-            return proceeds*(1-rate)
+    qty=decimal(shares); remain,proceeds=qty,D(0)
+    for p,q in levels(book,"bids"):
+        take=min(remain,q)
+        proceeds+=p*take-fee_amount(p,take,rate)
+        remain-=take
+        if remain<=0: return proceeds
     return None
 
 
 class PublicData:
-    """Adapter for documented public GET-only endpoints, using injected fetch."""
+    """Public market-data adapter. POST /books is read-only batch retrieval."""
     def __init__(self, fetch):
         self.fetch = fetch
 
     def book(self, asset):
         return self.fetch(CLOB+"/book?"+urlencode({"token_id":asset}))
 
+    def books(self,assets):
+        if not assets: return {}
+        if len(assets)>50: raise ValueError("batch limited to 50 public books")
+        response=self.fetch(CLOB+"/books",headers={"Content-Type":"application/json"},
+            data=canonical([{"token_id":asset} for asset in assets]).encode(),method="POST")
+        if not isinstance(response,list): raise ValueError("unexpected batch book response")
+        result={}
+        for b in response:
+            key=str(b.get("asset_id"))
+            if key in result: raise ValueError("duplicate asset in book response")
+            if key in assets: result[key]=b
+        return result
+
     def final_payout(self, asset, condition, outcome):
-        resp = self.fetch(DATA+"/v2/tokens?"+urlencode({"token_id":asset}))
-        rows = resp.get("data", []) if isinstance(resp, dict) else []
+        return self.final_payouts([(asset,condition,outcome)]).get(str(asset))
+
+    def final_payouts(self, tokens):
+        if not tokens: return {}
+        if len(tokens)>50: raise ValueError("maximum 50 token references per request")
+        resp=self.fetch(DATA+"/v2/tokens?"+urlencode({"token_id":",".join(str(t[0]) for t in tokens)}))
+        if not isinstance(resp,dict) or not isinstance(resp.get("data"),list):
+            raise ValueError("unexpected token reference response")
+        rows=resp["data"]
+        return {str(asset):self._verified_payout(rows,asset,condition,outcome) for asset,condition,outcome in tokens}
+
+    @staticmethod
+    def _verified_payout(rows,asset,condition,outcome):
         matches = [r for r in rows if str(r.get("token_id")) == str(asset)
                    and str(r.get("condition_id")).lower() == str(condition).lower()
                    and r.get("outcome") == outcome]

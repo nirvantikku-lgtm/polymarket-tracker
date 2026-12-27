@@ -8,7 +8,7 @@ from decimal import Decimal as D, ROUND_DOWN
 from pathlib import Path
 from research import (MODEL_VERSION, HORIZONS, audit_market, canonical, decimal,
     epoch, fee_assumption, fingerprint, grid_price, iso, liquidation,
-    simulate_buy, validate_book)
+    simulate_buy, validate_book, book_features)
 
 DEFAULT_DB = "paper.sqlite3"
 
@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS books (
  UNIQUE(asset_id,received_at)
 );
 CREATE INDEX IF NOT EXISTS book_asset_time ON books(asset_id,received_at);
+CREATE TABLE IF NOT EXISTS scan_runs (
+ id INTEGER PRIMARY KEY, started_at REAL NOT NULL, completed_at REAL NOT NULL,
+ strategy TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS scan_run_time ON scan_runs(started_at);
+CREATE TABLE IF NOT EXISTS shadow_forecasts (
+ strategy TEXT NOT NULL, event_id TEXT NOT NULL, condition_id TEXT NOT NULL,
+ asset_id TEXT NOT NULL, outcome TEXT NOT NULL, observed_at REAL NOT NULL,
+ probability REAL NOT NULL, baseline REAL NOT NULL, payload TEXT NOT NULL,
+ checked_at REAL, verified_at REAL, payout TEXT, settlement TEXT,
+ PRIMARY KEY(strategy,event_id)
+);
+CREATE INDEX IF NOT EXISTS forecast_pending ON shadow_forecasts(payout,checked_at);
 """
 
 
@@ -90,7 +103,7 @@ class Ledger:
                 cash += decimal(f["shares"])*decimal(row["payout"])
         return cash
 
-    def record(self, pick, now, market=None, legacy=False, legacy_id=None, scan=None):
+    def record(self, pick, now, market=None, legacy=False, legacy_id=None, scan=None, strategy=MODEL_VERSION, slot_seconds=300):
         p=pick or {}
         decision=p.get("ev",{}).get("decision","NO_TRADE")
         status="legacy_observation" if legacy else ("pending" if decision=="TRADE_CANDIDATE" else "no_trade")
@@ -114,8 +127,10 @@ class Ledger:
         if decision!="TRADE_CANDIDATE":
             reason=", ".join(p.get("ev",{}).get("failed_gates",[])) or "no eligible candidate"
         # Stable five-minute decision slot; same market/side cannot inflate sample counts.
-        sid=legacy_id or fingerprint({"slot":int(now//300),"condition":condition or p.get("slug"),
-                           "asset":asset or p.get("side"),"model":MODEL_VERSION})
+        key={"slot":int(now//slot_seconds),"condition":condition or p.get("slug"),
+             "asset":asset or p.get("side"),"model":strategy}
+        if slot_seconds!=300: key["slot_seconds"]=slot_seconds
+        sid=legacy_id or fingerprint(key)
         payload={"pick":pick,"audit":audit,"scan":scan,"mode":"PAPER_ONLY"}
         with self.tx():
             cur=self.db.execute("""INSERT OR IGNORE INTO signals
@@ -123,8 +138,72 @@ class Ledger:
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (sid,now,decision,status,reason,condition,asset,event,outcome,
                  p.get("ev",{}).get("model_prob_conservative"),p.get("entry_price"),
-                 cutoff,"v0.3-legacy" if legacy else MODEL_VERSION,canonical(payload),int(legacy)))
+                 cutoff,"v0.3-legacy" if legacy else strategy,canonical(payload),int(legacy)))
         return self.get(sid),cur.rowcount==1
+
+    def record_scan(self,started,completed,strategy,status,summary,payload):
+        """Raw scan observations are not independent bets or settled examples."""
+        with self.tx():
+            cur=self.db.execute("INSERT INTO scan_runs(started_at,completed_at,strategy,status,summary,payload) VALUES(?,?,?,?,?,?)",
+                (started,completed,strategy,status,canonical(summary),canonical(payload)))
+        return cur.lastrowid
+
+    def forecast_events(self,strategy):
+        return {r[0] for r in self.db.execute("SELECT event_id FROM shadow_forecasts WHERE strategy=?",(strategy,))}
+
+    def add_forecasts(self,strategy,now,items):
+        """First frozen audited forecast per event, independent of fill selection."""
+        added=0
+        with self.tx():
+            for pick,audit in items:
+                idx=pick["side_index"]
+                asset=audit["asset_ids"][idx]; outcome=audit["outcomes"][idx]
+                p=decimal(pick["ev"]["model_prob_conservative"]); baseline=decimal(pick["entry_price"])
+                if not (0<p<1 and 0<baseline<1) or outcome!=pick["side"]: continue
+                added+=self.db.execute("""INSERT OR IGNORE INTO shadow_forecasts
+                    (strategy,event_id,condition_id,asset_id,outcome,observed_at,probability,baseline,payload)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (strategy,audit["event_id"],audit["condition_id"],asset,outcome,now,float(p),float(baseline),
+                     canonical({"pick":pick,"rules_hash":audit["rules_hash"],"mode":"FORECAST_ONLY"}))).rowcount
+        return added
+
+    def settle_forecasts(self,api,now=None):
+        """Bound one batch to 50 unique outcomes per cycle; rotate pending checks."""
+        now=time.time() if now is None else now
+        rows=[dict(r) for r in self.db.execute("""SELECT * FROM shadow_forecasts WHERE payout IS NULL
+          AND (checked_at IS NULL OR checked_at<?) ORDER BY COALESCE(checked_at,0),observed_at LIMIT 50""",(now-60,))]
+        if not rows: return {"checked":0,"resolved":0,"error":None}
+        try:
+            payouts=api.final_payouts([(r["asset_id"],r["condition_id"],r["outcome"]) for r in rows])
+        except Exception as exc:
+            return {"checked":0,"resolved":0,"error":str(exc)}
+        resolved=0
+        with self.tx():
+            for row in rows:
+                p=payouts.get(row["asset_id"])
+                self.db.execute("UPDATE shadow_forecasts SET checked_at=? WHERE strategy=? AND event_id=?",(now,row["strategy"],row["event_id"]))
+                if p is not None:
+                    y=decimal(p["payout"])
+                    if not 0<=y<=1: continue
+                    resolved+=self.db.execute("""UPDATE shadow_forecasts SET verified_at=?,payout=?,settlement=?
+                       WHERE strategy=? AND event_id=? AND payout IS NULL""",
+                       (now,str(y),canonical(p),row["strategy"],row["event_id"])).rowcount
+        return {"checked":len(rows),"resolved":resolved,"error":None}
+
+    def forecast_report(self):
+        from validation import prospective_report
+        cohorts={}
+        for r in self.db.execute("SELECT * FROM shadow_forecasts ORDER BY observed_at,event_id"):
+            cohorts.setdefault(r["strategy"],[]).append(dict(r))
+        return {"forecasts":sum(len(v) for v in cohorts.values()),"cohorts":{k:prospective_report(v) for k,v in cohorts.items()},
+                "note":"Forecasts are not paper fills and never count toward the 100-settled-fill milestone."}
+
+    def previously_filled_events(self):
+        return {r[0] for r in self.db.execute("SELECT DISTINCT event_id FROM signals WHERE fill IS NOT NULL") if r[0]}
+
+    def open_cost(self):
+        return sum((decimal(json.loads(r[0])["total_cost"]) for r in self.db.execute(
+            "SELECT fill FROM signals WHERE status='filled' AND fill IS NOT NULL")),D(0))
 
     def import_legacy(self,path):
         """Idempotent import; never invent historical fills or settlements."""
@@ -157,7 +236,7 @@ class Ledger:
 
     def fill(self,sid,market,book,received_at,latency,override_bps=None):
         """A fresh recorded quote after the requested latency is mandatory.
-        One open paper exposure per underlying event, strict cash and 2% cap."""
+        One simulated fill per underlying event, strict cash, 2% per-fill / 10% open cap."""
         with self.tx():
             row=self.get(sid)
             if not row or row["status"]!="pending": return row
@@ -171,17 +250,19 @@ class Ledger:
                     raise ValueError("quote taken before modeled latency")
                 if received_at-row["observed_at"] > latency+60:
                     raise ValueError("signal expired before quote received")
-                validate_book(book,row["asset_id"],row["condition_id"],received_at)
+                bids,asks=validate_book(book,row["asset_id"],row["condition_id"],received_at)
+                if asks[0][0]-bids[0][0]>D("0.03"):
+                    raise ValueError("actual order-book spread exceeds 3 points")
                 if epoch(book["timestamp"]) < row["observed_at"]+latency:
                     raise ValueError("source quote predates modeled latency")
                 self.remember_book(row,book,received_at)
-                if self.db.execute("SELECT 1 FROM signals WHERE event_id=? AND status='filled' LIMIT 1",(row["event_id"],)).fetchone():
+                if self.db.execute("SELECT 1 FROM signals WHERE event_id=? AND fill IS NOT NULL LIMIT 1",(row["event_id"],)).fetchone():
                     raise ValueError("already exposed to this underlying event")
                 initial,cash=self.initial(),self.cash()
                 if initial is None or cash is None: raise ValueError("paper account not initialized")
-                budget=min(decimal(pick["stake"]),initial*D("0.02"),cash)
+                budget=min(decimal(pick["stake"]),initial*D("0.02"),cash,initial*D("0.10")-self.open_cost())
                 # Existing 2% cap, with no leverage/no deposit.
-                if budget<=0: raise ValueError("no available paper capital")
+                if budget<=0: raise ValueError("no available paper capital or 10% aggregate open cap reached")
                 rate,fee_source=fee_assumption(market,override_bps)
                 tick=decimal(book.get("tick_size"))
                 limit=grid_price(min(decimal(pick["entry_price"])+D("0.02"),D("0.97")),tick,ROUND_DOWN)
@@ -199,13 +280,15 @@ class Ledger:
                 effective=decimal(f["total_cost"])/decimal(f["shares"])
                 if decimal(row["probability"])/effective-1<D("0.03"):
                     raise ValueError("re-priced paper EV below gate")
-                f.update({"fee_source":fee_source,"fee_rate":str(rate),"limit_price":str(limit),
+                f.update({"fee_source":fee_source,"fee_rate":rate["rate"],"fee_model":rate,"limit_price":str(limit),
+                          "book_features":book_features(bids,asks),
+                          "slippage_vs_signal_points":str((decimal(f["average_price"])-decimal(pick["entry_price"]))*100),
                           "requested_budget":str(budget),"latency_seconds":received_at-row["observed_at"],
                           "source_quote_timestamp":book.get("timestamp"),
                           "take_profit_heuristic":str(grid_price(min(decimal(f["average_price"])+D(".10"),D(".95")),tick)),
                           "stop_heuristic":str(grid_price(max(decimal(f["average_price"])-D(".07"),D(".02")),tick))})
                 self.db.execute("UPDATE signals SET status='filled',fill=?,fill_at=?,fee_rate=? WHERE id=?",
-                                (canonical(f),received_at,str(rate),sid))
+                                (canonical(f),received_at,rate["rate"],sid))
             except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
                 self.db.execute("UPDATE signals SET status='rejected',reason=? WHERE id=?",(str(exc),sid))
         return self.get(sid)
@@ -253,7 +336,7 @@ class Ledger:
                 bids,asks=validate_book(book,row["asset_id"],row["condition_id"],received)
                 f=json.loads(row["fill"])
                 mid=(bids[0][0]+asks[0][0])/2
-                exit_val=liquidation(book,f["shares"],row["fee_rate"])
+                exit_val=liquidation(book,f["shares"],f.get("fee_model",row["fee_rate"]))
                 with self.tx():
                     self.remember_book(row,book,received)
                     for k in due:
@@ -313,7 +396,7 @@ class Ledger:
                       "executable_net_markout_usd":str(decimal(obs["exit_value"])-decimal(f["total_cost"])) if obs["exit_value"] is not None else None})
             out.append({"signal_id":row["id"],"logged_at":iso(row["observed_at"]),"decision":row["decision"],
                         "status":row["status"],"reason":row["reason"],"legacy":bool(row["legacy"]),
-                        "event_id":row["event_id"],"pick":json.loads(row["payload"])["pick"],
+                        "event_id":row["event_id"],"model_version":row["model_version"],"pick":json.loads(row["payload"])["pick"],
                         "fill":f,"payout":row["payout"],"settled_pnl":profit,"observations":observations})
         bm=sum(x[0] for x in brier)/len(brier) if brier else None
         bb=sum(x[1] for x in brier)/len(brier) if brier else None
@@ -327,7 +410,30 @@ class Ledger:
                 if obs["executable_net_markout_usd"] is not None:
                     g["net_n"]+=1
                     g["net_sum"]+=decimal(obs["executable_net_markout_usd"])
-        return {"signals":len(rows),"legacy_observations":sum(r["legacy"] for r in rows),
+        cohorts={}
+        for r in rows:
+            name=r["model_version"]
+            c=cohorts.setdefault(name,{"signals":0,"fills":0,"settled":0,"events":set(),
+                "settled_pnl":D(0),"brier":0.0,"baseline_brier":0.0,"binary_n":0})
+            c["signals"]+=1
+            if r["fill"] is not None: c["fills"]+=1
+            if r["status"]!="settled": continue
+            c["settled"]+=1; c["events"].add(r["event_id"])
+            f=json.loads(r["fill"]); y=decimal(r["payout"])
+            c["settled_pnl"]+=decimal(f["shares"])*y-decimal(f["total_cost"])
+            if y in (0,1) and r["probability"] is not None and r["baseline"] is not None:
+                p,q=float(r["probability"]),float(r["baseline"])
+                if 0<=p<=1 and 0<=q<=1:
+                    c["binary_n"]+=1; c["brier"]+=(p-float(y))**2; c["baseline_brier"]+=(q-float(y))**2
+        cohort_report={}
+        for name,c in cohorts.items():
+            n=c["binary_n"]
+            cohort_report[name]={"signals":c["signals"],"fills":c["fills"],"settled":c["settled"],
+                "unique_settled_events":len(c["events"]-{None}),"realized_pnl":str(c["settled_pnl"]),
+                "binary_n":n,"brier":c["brier"]/n if n else None,"baseline_brier":c["baseline_brier"]/n if n else None}
+        scans=self.db.execute("SELECT count(*),sum(status='ok'),sum(status='error') FROM scan_runs").fetchone()
+        return {"scan_runs":scans[0],"successful_scans":scans[1] or 0,"failed_scans":scans[2] or 0,
+            "aggregate_open_cost":str(self.open_cost()),"cohorts":cohort_report,"signals":len(rows),"legacy_observations":sum(r["legacy"] for r in rows),
             "no_trade":sum(r["decision"]=="NO_TRADE" for r in rows if not r["legacy"]),
             "rejected":sum(r["status"]=="rejected" for r in rows),
             "pending":sum(r["status"]=="pending" for r in rows),"simulated_fills":len(filled),
@@ -386,7 +492,7 @@ class Ledger:
                 "note":"Retrospective order-book ask comparison only, not fills, P&L or measured news latency; first public observation time may be later than trade time. Missing data stays missing."}
 
     def export_csv(self,path):
-        fields=["signal_id","logged_at","decision","status","reason","legacy","event_id","pick","fill","payout","settled_pnl","observations"]
+        fields=["signal_id","logged_at","decision","status","reason","legacy","event_id","model_version","pick","fill","payout","settled_pnl","observations"]
         with open(path,"w",newline="") as f:
             writer=csv.DictWriter(f,fieldnames=fields)
             writer.writeheader()

@@ -1,0 +1,87 @@
+# Prospective validation protocol (v0.5)
+
+## What this is
+
+A public-data, paper-only research tool; no credentials, signing, order routes,
+or real execution. Faster sampling increases observations, not independence or
+edge. Price movement, whale size, market volume, a low spread, book pressure,
+and a high heuristic score do not establish a profitable signal.
+
+## Live observation and execution
+
+* Target one non-overlapping scan every 60 seconds. Request market pages of up
+  to 100 and deduplicate condition IDs. Offset pages can shift with live volume;
+  the resulting sample is not exhaustive. Freeze the actual observed sample,
+  scores, blockers, and timestamps. Log failures as failures, not zero movement.
+* Gate the legacy momentum hypothesis on a 180-second metadata threshold, rules
+  and outcome mapping, existing EV/liquidity/volume/spread thresholds, and fresh
+  deduplicated whale prints. Restrict to distinct events. A validated book is
+  independently required after a modeled delay; no midpoint fill. Use actual
+  ask depth, tick price cap, min share/notional, and cash remaining.
+* Max 2% initial simulated bankroll each fill, max 10% currently committed
+  capital, one fill ever per underlying event. No retries that invent a fill
+  in the absence of a fresh quote. No maker queue or rebate claims.
+* For fee-enabled markets, documented per-share taker fee is
+  `rate * price * (1-price)` when a market supplies the supported exponent-1
+  schedule. Round per displayed level to five decimals, charge the cost on
+  simulated buys/sells, and label unsupported/override assumptions. Actual
+  exchange match sizes and rounding can differ from aggregated levels.
+* Signals and markouts use source and receipt timestamps. Observed quote data
+  does not prove a fill could have occurred. Quote volume can disappear.
+  The model does not simulate queue placement, cancels between polls, funding,
+  maker fills, or automated profit-taking/stops.
+
+## Predictive validation distinct from fill performance
+
+* Freeze the first audited forecast for each event and strategy, selecting by
+  volume order rather than whether the forecast wins or trades. Record no-stake
+  forecasts separately from hypothetical transactions. Verify only explicit
+  matching settlement records. Exclude fractional payouts from binary scoring.
+* Gamma price-proxy baseline for the legacy momentum cohort. For the live-book
+  cohort use midpoint `(bid+ask)/2`; experimental microprice
+  `(ask*bid_qty+bid*ask_qty)/(bid_qty+ask_qty)`; also store depth imbalance
+  `(bid_depth-ask_depth)/(bid_depth+ask_depth)` within two price points of best
+  quotes. Microprice is a short-horizon order-flow proxy; treating it as an
+  event-resolution probability is deliberately a hypothesis, not established.
+* Report Brier = mean((p-y)^2), log loss = mean(-y log(p)-(1-y)log(1-p)),
+  Brier skill = 1 - Brier_model/Brier_baseline. A paired event bootstrap gives a
+  descriptive 95% interval of the difference; correlated underlying events may
+  still invalidate independence. Reliability bins report counts and outcomes.
+* Chronological diagnostic holds out the last 30% of all frozen forecast event
+  times. Only labels verified before the test boundary can train. Fixed shrinkage
+  grid: p = baseline + alpha*(model-baseline), alpha in {0,.25,.5,.75,1}; minimum
+  50 prior resolved events and 30 later binary events. Never automatically
+  deploy alpha. A moving split is a diagnostic, not a permanent untouched final
+  holdout; freeze a future evaluation window before changing hypotheses.
+* 100 distinct settled paper fill events is only an initial milestone. Shadow
+  forecasts and repeated observations are not counted toward it. Compare
+  calibration, after-fee P&L, drawdown and markout with confidence intervals,
+  by category, price band, time-to-event and source quality. Realized-only
+  drawdown misses open-position risk. Avoid choosing the winning wallet or
+  strategy after seeing the test data.
+
+## Next research experiments, not implemented
+
+* Streaming connector: subscribe to public market channel; 10s text PING,
+  track per-asset epoch and sequence, replace with snapshot, invalidate on
+  gaps, disconnects or epoch changes. Do not use stale reconstructed books.
+  REST data remains the authoritative snapshot for current paper fills.
+* Pre-register feature ablations for market baseline, momentum, depth pressure,
+  and wallet flow. Add strictly as-of news first-seen/source-publication/
+  ingestion timestamps. Compare matched controls and latency-stressed results.
+* Add anchored and rolling forward splits with event-family grouping, locked
+  out-of-time final test, proper scoring, sharpness/reliability, and uncertainty.
+  For sports, matched external de-vigged odds and verified exact rules are
+  necessary to test market-relative predictive value.
+* Real closing-line sampling requires verified actual event close/time and
+  price, not current price or scheduled start. Side and rule changes must be
+  tracked explicitly. Paper markout is not realized trading P&L.
+
+## Sources
+
+- Polymarket market details: https://docs.polymarket.com/market-data/market-details
+- Official fee formula and rounding: https://docs.polymarket.com/trading/fees
+- Public book batch endpoint: https://docs.polymarket.com/api-reference/market-data/get-order-books-request-body
+- Settlement/token analytics: https://docs.polymarket.com/market-data/public-analytics
+- Stream sequencing and reconnect guidance: https://docs.polymarket.com/market-data/realtime-data
+- Martin et al., *Optimal probabilistic forecasts: When do they work?* (2022), https://doi.org/10.1016/j.ijforecast.2021.05.008
