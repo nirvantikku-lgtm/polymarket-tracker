@@ -7,6 +7,9 @@ from pathlib import Path
 GAMMA = "https://gamma-api.polymarket.com"
 DATA = "https://data-api.polymarket.com"
 DISCLAIMER = "Signals are simple heuristics, NOT financial advice. No guaranteed profits."
+PICK_DISCLAIMER = ("NOT financial advice. This is a transparent heuristic experiment, not an edge. "
+                   "You may lose your entire stake. Prices already reflect public information; "
+                   "check legality/age rules, live ask price, fees and slippage before any trade. No auto-trading.")
 
 def fetch(url, headers=None, data=None, method=None):
     h = {"User-Agent": "polymarket-tracker/0.2"}
@@ -66,6 +69,115 @@ def signals(m):
     if y is not None and (y <= 0.05 or y >= 0.95) and vol >= 500_000:
         out.append("extreme price + high volume (tail risk / late info?)")
     return out
+
+def parse_outcomes(m):
+    raw = m.get("outcomes") or '["Yes","No"]'
+    try:
+        out = json.loads(raw) if isinstance(raw, str) else raw
+        return out if isinstance(out, list) and out else ["Yes", "No"]
+    except json.JSONDecodeError:
+        return ["Yes", "No"]
+
+def parse_dt(v):
+    if not v: return None
+    try: return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError: return None
+
+def is_stale(m, now=None):
+    """Stale = inactive/closed/archived, not updated in 6h, or thin volume/liquidity.
+    Live sports markets can have a past endDate (=start), so a recently-updated
+    active market is not rejected on endDate alone."""
+    now = now or datetime.now(timezone.utc)
+    if m.get("closed") or m.get("archived") or m.get("active") is False: return True
+    upd = parse_dt(m.get("updatedAt"))
+    if upd and (now - upd).total_seconds() > 6 * 3600: return True
+    end = parse_dt(m.get("endDate"))
+    if end and (now - end).total_seconds() > 24 * 3600 and not (upd and (now - upd).total_seconds() <= 3600):
+        return True
+    if float(m.get("volume24hr") or 0) < 10_000: return True
+    if float(m.get("liquidityNum") or m.get("liquidity") or 0) < 10_000: return True
+    return False
+
+def score_market(m, trades=None, now=None):
+    """Transparent 0-100 heuristic score, or None if filtered out.
+    momentum 30 + volume/liquidity 25 + spread 20 + liquidity depth 15 + whale flow 10.
+    Side follows 1h momentum direction (Yes if up/flat, else No)."""
+    y = yes_price(m)
+    if y is None or y < 0.05 or y > 0.95 or is_stale(m, now): return None
+    prices = parse_prices(m)
+    try: no = float(prices[1])
+    except (IndexError, TypeError, ValueError): no = 1 - y
+    if no < 0.05 or no > 0.95: return None
+    ch = float(m.get("oneHourPriceChange") or 0)
+    side_idx = 0 if ch >= 0 else 1
+    outcomes = parse_outcomes(m)
+    side = str(outcomes[side_idx]) if side_idx < len(outcomes) else ("Yes" if side_idx == 0 else "No")
+    entry = y if side_idx == 0 else no
+    vol = float(m.get("volume24hr") or 0)
+    liq = float(m.get("liquidityNum") or m.get("liquidity") or 0)
+    spread = m.get("spread"); spread = float(spread) if spread is not None else None
+    reasons, comp = [], {}
+    comp["momentum"] = round(30 * min(abs(ch) / 0.10, 1.0), 1)
+    reasons.append(f"momentum 1h {ch*100:+.1f}pts -> follow {side} ({comp['momentum']}/30)"
+                   + ("; WARNING large move, chasing risk" if abs(ch) >= 0.20 else ""))
+    ratio = vol / liq if liq > 0 else 0
+    comp["volume_liquidity"] = round(25 * min(ratio / 5.0, 1.0), 1)
+    reasons.append(f"volume/liquidity {ratio:.1f}x, vol24h {fmt_money(vol)} ({comp['volume_liquidity']}/25)")
+    comp["spread"] = round(20 * max(0.0, 1 - max(0.0, (spread or 0.05) - 0.01) / 0.09), 1) if spread is not None else 5.0
+    reasons.append(f"spread {spread if spread is not None else 'unknown'} ({comp['spread']}/20)")
+    comp["liquidity"] = round(15 * min(liq / 500_000, 1.0), 1)
+    reasons.append(f"liquidity {fmt_money(liq)} ({comp['liquidity']}/15)")
+    # Whale flow: net recent large-trade notional aligned with side (outcome_index).
+    net, matched = 0.0, 0
+    for t in trades or []:
+        if t.get("slug") != m.get("slug") and t.get("condition_id") != m.get("conditionId") \
+           and t.get("title") != m.get("question"): continue
+        matched += 1
+        aligned = (t.get("outcome_index") == side_idx)
+        sign = 1 if str(t.get("side", "")).upper() == "BUY" else -1
+        if not aligned: sign = -sign
+        net += sign * float(t.get("notional_usd") or float(t.get("size") or 0) * float(t.get("price") or 0))
+    comp["whale_flow"] = round(10 * min(max(net, 0) / 5000, 1.0), 1) if matched else 0.0
+    reasons.append(f"whale flow net {fmt_money(net)} aligned from {matched} recent large trade(s) ({comp['whale_flow']}/10)"
+                   if matched else "whale flow: no matching recent large trades (0/10)")
+    return {"question": m.get("question"), "slug": m.get("slug"), "side": side, "side_index": side_idx,
+            "entry_price": round(entry, 4), "yes_price": round(y, 4), "score": round(sum(comp.values()), 1),
+            "components": comp, "reasons": reasons, "volume24hr": vol, "liquidity": liq,
+            "spread": spread, "change_1h": ch, "end_date": m.get("endDate")}
+
+def pick_candidate(markets, trades=None, bankroll=100.0, now=None):
+    """ONE highest-scoring candidate, or None. Stake capped at 2% of bankroll,
+    scaled by score (suggested % = 2% x score/100)."""
+    if bankroll <= 0: raise ValueError("bankroll must be > 0")
+    scored = [s for s in (score_market(m, trades, now) for m in markets) if s]
+    if not scored: return None
+    best = max(scored, key=lambda s: s["score"])
+    pct = round(2.0 * best["score"] / 100, 2)  # % of bankroll, hard cap 2%
+    stake = round(bankroll * pct / 100, 2)
+    entry = best["entry_price"]
+    best.update({"bankroll": bankroll, "stake_pct": pct, "max_stake_pct": 2.0,
+                 "max_stake": round(bankroll * 0.02, 2), "stake": stake,
+                 "shares": round(stake / entry, 2) if entry else 0,
+                 "take_profit_price": round(min(entry + 0.10, 0.95), 4),
+                 "stop_price": round(max(entry - 0.07, 0.02), 4),
+                 "candidates_scanned": len(markets), "candidates_eligible": len(scored),
+                 "disclaimer": PICK_DISCLAIMER})
+    return best
+
+def format_pick(p):
+    if not p:
+        return ("No eligible candidate right now (all filtered: extreme price <5%/>95%, "
+                "stale, or thin volume/liquidity). No trade is a valid pick.\n" + PICK_DISCLAIMER)
+    lines = [f"PICK (heuristic only): {p['side']} @ {p['entry_price']:.2f}  -  {p['question']}",
+             f"Score {p['score']}/100  components: " + ", ".join(f"{k} {v}" for k, v in p["components"].items()),
+             f"Stake: ${p['stake']:.2f} = {p['stake_pct']}% of ${p['bankroll']:.2f} bankroll "
+             f"(hard cap 2% = ${p['max_stake']:.2f})  ~{p['shares']} shares",
+             f"Entry: only at <= {min(p['entry_price'] + 0.02, 0.97):.2f} live ask; do not chase above that.",
+             f"Exit: take profit at {p['take_profit_price']:.2f} (+10pts) or stop at {p['stop_price']:.2f} (-7pts), "
+             "whichever first; re-evaluate within 1h, exit if momentum reverses >=5pts against you or spread >0.05.",
+             "Reasons:"] + [f"  - {r}" for r in p["reasons"]] + \
+            [f"Scanned {p['candidates_scanned']} markets, {p['candidates_eligible']} eligible.", PICK_DISCLAIMER]
+    return "\n".join(lines)
 
 def normalize_markets(rows):
     return [{"question":m.get("question"),"slug":m.get("slug"),"yes_pct":round(yes_price(m)*100,2) if yes_price(m) is not None else None,
@@ -151,6 +263,10 @@ def main(argv=None):
     wh = add("whales","Recent large trades"); wh.add_argument("--min-usd",type=float,default=5000)
     add("signals","Heuristic edge/mispricing flags")
     add("summary","AI summary if API key set, else raw signals")
+    pk = sub.add_parser("pick",help="ONE heuristic candidate (not financial advice, stake capped 2%%)")
+    pk.add_argument("--bankroll",type=float,default=100.0,help="bankroll in USD (default 100)")
+    pk.add_argument("--limit",type=int,default=50,help="markets to scan (default 50)")
+    pk.add_argument("--json",action="store_true")
     args = p.parse_args(argv)
     try:
         if args.cmd in ("markets","signals","summary"):
@@ -171,6 +287,13 @@ def main(argv=None):
             if args.json or args.csv or args.out: export(slim,"csv" if args.csv else "json",args.out); return 0
             if not slim: print(f"No trades >= {fmt_money(args.min_usd)} in recent sample. Lower --min-usd.")
             for r in slim: print(f"{fmt_money(r['notional_usd'])} {r['side']} {r['outcome']} @ {r['price']}  {r['title']}  {r['name'] or (r['wallet'] or '')[:10]}")
+        elif args.cmd == "pick":
+            if args.bankroll <= 0: print("Error: --bankroll must be > 0",file=sys.stderr); return 2
+            rows = top_markets(args.limit)
+            try: trades = recent_trades(100, 500)
+            except Exception: trades = []  # whale flow optional
+            p = pick_candidate(rows, trades, args.bankroll)
+            print(json.dumps(p,indent=2) if args.json else format_pick(p))
         elif args.cmd == "watch":
             cfg = load_config(args.config)
             watch(args.limit, args.interval or cfg["interval_seconds"], args.threshold if args.threshold is not None else cfg["move_threshold_pts"], args.iterations, cfg["watchlist"])
