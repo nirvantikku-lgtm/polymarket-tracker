@@ -331,3 +331,37 @@ against exposure; P&L is realized only upon verified settlement. These are
 different sampling policies, not matched-event comparative performance.
 The lab is opt-in, and its databases use the existing persistent Docker
 volume in a separate subdirectory. The conservative ledger is not moved.
+
+## v0.10: Executable same-market pair arbitrage research
+
+Opt-in separate public-data diagnostic, not a funded paper account. It
+looks for complete two-outcome sets **within the same condition**, using
+both live ask ladders, fee metadata, exact equal share sizes (25 shares
+per leg), documented minimums, and a labeled $0.10 operational reserve.
+It requires at least 1% projected net return on modeled entry costs.
+Simulated orders are bounded by the signal prices, with independent
+later quotes after at least 5s per leg (or longer market delay). A failed
+second leg triggers a separate later bid-side unwind simulation. Unpriced
+or interrupted exposure remains visible; no missing fills are invented.
+Complete pairs are **unsettled projected value**, not realized redemption.
+
+```bash
+docker compose --profile stream --profile lab --profile arb up -d --build
+docker compose logs --tail 10 arb-research
+docker compose exec arb-research python arb_lab.py report --db /data/arb-lab.sqlite3
+```
+
+To run locally:
+```bash
+python arb_lab.py run --limit 300 --conditions 24 --interval 60
+python arb_lab.py report
+```
+
+Each scan rotates at most 24 conditions, requests the two books in one
+batch, requires a maximum 5-second source age and 2-second timestamp
+skew, and deduplicates identical source quotes. At most one sequential
+trial starts per scan by default. Up to three bounded rechecks are
+allowed after the target latency. The separate journal records failed
+and interrupted stages. Opportunity-run spans describe observed samples,
+not continuous executable availability. No order calls, wallet, merge,
+settlement, cross-market or negative-risk conversion are performed.

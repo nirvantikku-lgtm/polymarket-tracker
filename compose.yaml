@@ -27,6 +27,16 @@ services:
     command: ["python","lab.py","run","--directory","/data/lab","--bankroll","500","--limit","300","--max-candidates","5","--interval","60"]
     security_opt:
       - no-new-privileges:true
+  arb-research:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["arb"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","arb_lab.py","run","--db","/data/arb-lab.sqlite3","--limit","300","--conditions","24","--latency","5","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
   stream:
     image: polymarket-paper:local
     build: .

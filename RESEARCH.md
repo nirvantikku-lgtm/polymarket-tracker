@@ -165,3 +165,34 @@ Source: https://docs.polymarket.com/market-data/market-details
 and https://docs.polymarket.com/trading/place-orders (minimum order
 notional and shares respectively). Neither increased activity nor
 positive in-sample P&L proves edge.
+
+## v0.10 same-condition paired-outcome execution study
+
+Polymarket's positions documentation describes one complete complementary
+pair as backed by one unit of collateral. Simulate the simplest case:
+same audited condition and identical shares on both outcome books. At a
+fixed quantity of 25 shares, walk the top 20 ask levels on each side and
+require both documented notional/share minimums and a known fee model.
+Projected net = quantity - fee-inclusive combined purchase costs - $0.10
+assumed operational reserve. Require projected net >= 1% of cost.
+The reserve is a stress assumption, not a quote for onchain fees. Use
+strict source-time and pair-skew validation; no quote interpolation.
+Reject price deterioration beyond the original caps. First leg uses
+the first outcome in audited order, only after both delayed quotes still
+pass. Second leg uses a genuinely later quote and verifies the actual
+first-leg cost against the new second-leg cost. A failed second leg
+requires a separate later fresh bid-side full-depth liquidation; failed
+unwind leaves the exact first-leg cost unpriced. Ledger commits precede
+each next simulated step. A successful pair still needs real redemption
+or verified complementary settlement, neither of which is simulated
+as an observed realization.
+
+Trials are independent diagnostics, not capital-constrained portfolio
+returns. Identical snapshots deduplicate; repeated opportunities on the
+same condition across distinct timestamps are not independent events.
+Sampled opportunity-run span is an observation interval, not proof of
+persistence. The top-volume rotating sample can miss fast or thin
+markets. Displayed depth does not guarantee actual execution.
+
+Source: https://docs.polymarket.com/concepts/positions-tokens
+and https://docs.polymarket.com/trading/place-orders.
