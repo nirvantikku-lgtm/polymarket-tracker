@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Polymarket Tracker v0.3 - live, read-only. No trading, not financial advice."""
+"""Polymarket Tracker v0.4 - live, read-only. No trading, not financial advice."""
 import argparse, csv, io, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from decimal import Decimal, ROUND_DOWN
+from paper import Ledger, DEFAULT_DB
+from research import PublicData, audit_market, epoch, wallet_exposure
 
 GAMMA = "https://gamma-api.polymarket.com"
 DATA = "https://data-api.polymarket.com"
@@ -12,7 +15,7 @@ PICK_DISCLAIMER = ("NOT financial advice. This is a transparent heuristic experi
                    "check legality/age rules, live ask price, fees and slippage before any trade. No auto-trading.")
 
 def fetch(url, headers=None, data=None, method=None):
-    h = {"User-Agent": "polymarket-tracker/0.2"}
+    h = {"User-Agent": "polymarket-tracker/0.4"}
     if headers: h.update(headers)
     req = urllib.request.Request(url, headers=h, data=data, method=method)
     with urllib.request.urlopen(req, timeout=25) as r:
@@ -80,7 +83,9 @@ def parse_outcomes(m):
 
 def parse_dt(v):
     if not v: return None
-    try: return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    try:
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else None
     except ValueError: return None
 
 def is_stale(m, now=None):
@@ -130,8 +135,9 @@ def score_market(m, trades=None, now=None):
     # Whale flow: net recent large-trade notional aligned with side (outcome_index).
     net, matched = 0.0, 0
     for t in trades or []:
-        if t.get("slug") != m.get("slug") and t.get("condition_id") != m.get("conditionId") \
-           and t.get("title") != m.get("question"): continue
+        if not ((m.get("conditionId") and t.get("condition_id")==m.get("conditionId")) or
+                (m.get("slug") and t.get("slug")==m.get("slug"))): continue
+        if t.get("outcome_index") not in (0,1) or str(t.get("side","")).upper() not in ("BUY","SELL"): continue
         matched += 1
         aligned = (t.get("outcome_index") == side_idx)
         sign = 1 if str(t.get("side", "")).upper() == "BUY" else -1
@@ -150,17 +156,17 @@ def score_market(m, trades=None, now=None):
 def pick_candidate(markets, trades=None, bankroll=100.0, now=None):
     """ONE highest-scoring candidate, or None. Stake capped at 2% of bankroll,
     scaled by score (suggested % = 2% x score/100)."""
-    if bankroll <= 0: raise ValueError("bankroll must be > 0")
+    if not math.isfinite(bankroll) or bankroll <= 0: raise ValueError("bankroll must be finite and > 0")
     scored = [s for s in (score_market(m, trades, now) for m in markets) if s]
     if not scored: return None
     best = max(scored, key=lambda s: s["score"])
     pct = round(2.0 * best["score"] / 100, 2)  # % of bankroll, hard cap 2%
-    stake = round(bankroll * pct / 100, 2)
+    stake = float((Decimal(str(bankroll))*Decimal(str(pct))/100).quantize(Decimal(".01"),rounding=ROUND_DOWN))
     entry = best["entry_price"]
     best["ev"] = ev_gates(best)
     if best["ev"]["decision"] == "NO_TRADE": pct, stake = 0.0, 0.0
     best.update({"bankroll": bankroll, "stake_pct": pct, "max_stake_pct": 2.0,
-                 "max_stake": round(bankroll * 0.02, 2), "stake": stake,
+                 "max_stake": float((Decimal(str(bankroll))*Decimal(".02")).quantize(Decimal(".01"),rounding=ROUND_DOWN)), "stake": stake,
                  "shares": round(stake / entry, 2) if entry else 0,
                  "take_profit_price": round(min(entry + 0.10, 0.95), 4),
                  "stop_price": round(max(entry - 0.07, 0.02), 4),
@@ -176,7 +182,7 @@ def format_pick(p):
     if ev.get("decision") == "NO_TRADE":
         return "\n".join([f"NO TRADE - best candidate failed gates: {', '.join(ev.get('failed_gates',[]))}",
             f"Best candidate was: {p['side']} @ {p['entry_price']:.2f} - {p['question']} (score {p['score']}/100)",
-            f"Conservative model prob {ev.get('model_prob_conservative')} vs entry {p['entry_price']} = EV {ev.get('ev_per_dollar',0)*100:+.1f}% per $ after costs",
+            f"Uncalibrated heuristic prob {ev.get('model_prob_conservative')} vs entry {p['entry_price']} = EV {ev.get('ev_per_dollar',0)*100:+.1f}% per $ after assumed buffers",
             "Gates: " + ", ".join(f"{k}={'PASS' if v else 'FAIL'}" for k,v in ev.get("gates",{}).items()),
             "No signal is a valid signal. Log it with: python3 main.py paper log", PICK_DISCLAIMER])
     lines = [f"PICK (heuristic only, gates passed): {p['side']} @ {p['entry_price']:.2f}  -  {p['question']}",
@@ -186,7 +192,7 @@ def format_pick(p):
              f"Entry: only at <= {min(p['entry_price'] + 0.02, 0.97):.2f} live ask; do not chase above that.",
              f"Exit: take profit at {p['take_profit_price']:.2f} (+10pts) or stop at {p['stop_price']:.2f} (-7pts), "
              "whichever first; re-evaluate within 1h, exit if momentum reverses >=5pts against you or spread >0.05.",
-             f"Conservative model prob {ev.get('model_prob_conservative')} vs entry {p['entry_price']} = EV {ev.get('ev_per_dollar',0)*100:+.1f}% per $ after costs; all gates PASS",
+             f"Uncalibrated heuristic prob {ev.get('model_prob_conservative')} vs entry {p['entry_price']} = EV {ev.get('ev_per_dollar',0)*100:+.1f}% per $ after assumed buffers; legacy gates PASS (not execution approval)",
              "Reasons:"] + [f"  - {r}" for r in p["reasons"]] + \
             [f"Scanned {p['candidates_scanned']} markets, {p['candidates_eligible']} eligible.", PICK_DISCLAIMER]
     return "\n".join(lines)
@@ -378,38 +384,102 @@ def paper_read(path=PAPER_DEFAULT):
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
 
 def paper_evaluate(records, fetch_market=market_by_slug):
-    """Markouts/CLV proxy: current Yes/No price vs logged entry. Resolved if
-    price >=0.99 or <=0.01. Calibration: model prob vs realized (resolved only)."""
-    rows, calib = [], defaultdict(lambda: {"n":0,"model_sum":0.0,"wins":0})
+    """Legacy observation compatibility: never infer resolution from prices."""
+    rows = []
     for r in records:
-        pk = r.get("pick")
-        if not pk or r.get("decision") != "TRADE_CANDIDATE":
-            rows.append({"logged_at":r.get("logged_at"),"decision":r.get("decision"),"status":"no_trade_logged"}); continue
-        try: m = fetch_market(pk["slug"])
-        except Exception: m = None
-        if not m:
-            rows.append({"logged_at":r.get("logged_at"),"slug":pk.get("slug"),"status":"market_not_found"}); continue
-        prices = parse_prices(m)
-        try: cur = float(prices[pk.get("side_index",0)])
-        except (IndexError,TypeError,ValueError): cur = None
-        if cur is None:
-            rows.append({"logged_at":r.get("logged_at"),"slug":pk.get("slug"),"status":"no_price"}); continue
-        resolved = cur >= 0.99 or cur <= 0.01
-        won = cur >= 0.99
-        bucket = f"{int(pk['ev']['model_prob_conservative']*10)*10}-{int(pk['ev']['model_prob_conservative']*10)*10+10}%"
-        if resolved:
-            c = calib[bucket]; c["n"] += 1; c["model_sum"] += pk["ev"]["model_prob_conservative"]; c["wins"] += 1 if won else 0
-        rows.append({"logged_at":r.get("logged_at"),"question":pk.get("question"),"side":pk.get("side"),
-            "entry_price":pk["entry_price"],"current_price":round(cur,4),
-            "markout_pts":round((cur-pk["entry_price"])*100,2),
-            "clv_proxy_pts":round((cur-pk["entry_price"])*100,2),
-            "pnl_per_share_if_exit_now":round(cur-pk["entry_price"],4),
-            "status":"resolved_won" if won else "resolved_lost" if resolved else "open",
-            "model_prob":pk["ev"]["model_prob_conservative"]})
-    calibration = [{"bucket":k,"n":v["n"],"avg_model_prob":round(v["model_sum"]/v["n"],3),
-                    "realized_win_rate":round(v["wins"]/v["n"],3)} for k,v in sorted(calib.items()) if v["n"]]
-    return {"rows":rows,"calibration":calibration,
-            "note":"CLV here is a markout proxy vs current price, not true closing-line value. Small samples prove nothing; log >=100 paper picks before trusting calibration."}
+        pk = r.get("pick") or {}
+        row = {"logged_at": r.get("logged_at"), "decision": r.get("decision"),
+               "status": "legacy_observation", "slug": pk.get("slug")}
+        if pk and r.get("decision") == "TRADE_CANDIDATE":
+            try:
+                market = fetch_market(pk["slug"])
+                cur = float(parse_prices(market)[pk["side_index"]])
+                row["indicative_price"] = cur
+                row["indicative_markout_pts"] = (cur-pk["entry_price"])*100
+            except (Exception):
+                pass
+        rows.append(row)
+    return {"rows":rows,"calibration":[],"note":"Historical observations are not verified fills or settlements."}
+
+
+def coverage_report(markets, now):
+    audits = [audit_market(m,now) for m in markets]
+    return {"scanned":len(audits),"passed":sum(a["pass"] for a in audits),
+            "issues":dict(Counter(i for a in audits for i in a["issues"])),
+            "markets":audits,"note":"Top-volume sample only; missing markets are not measured. Field audit is not legal or semantic rules verification."}
+
+
+def paper_command(args):
+    if not math.isfinite(args.latency_seconds) or not 0<=args.latency_seconds<=60:
+        raise ValueError("--latency-seconds must be 0 to 60")
+    api = PublicData(fetch)
+    path = args.db or (str(Path(args.file).with_suffix(".sqlite3")) if args.file!=PAPER_DEFAULT else DEFAULT_DB)
+    with Ledger(path) as ledger:
+        migration=ledger.import_legacy(args.file)
+        if migration["invalid"]:
+            print(f"Skipped {migration['invalid']} invalid legacy records",file=sys.stderr)
+        ledger.expire_pending()
+        if args.action=="log":
+            ledger.init_account(args.bankroll)
+            rows=top_markets(args.limit)
+            try:
+                trades=recent_trades(100,500)
+                whale_source_ok=True
+            except Exception:
+                trades=[]
+                whale_source_ok=False
+            now=time.time()
+            dt=datetime.fromtimestamp(now,timezone.utc)
+            pick=pick_candidate(rows,trades,args.bankroll,dt)
+            market=next((m for m in rows if pick and m.get("slug")==pick.get("slug")),None)
+            scan=coverage_report(rows,now)
+            scan["whale_source_ok"]=whale_source_ok
+            scan["scores"]=[dict(scored,ev=ev_gates(scored)) for m in rows
+                            if (scored:=score_market(m,trades,dt)) is not None]
+            rec,created=ledger.record(pick,now,market,scan=scan)
+            if created and rec["status"]=="pending":
+                try:
+                    delay=float(market.get("secondsDelay") or 0)
+                    if not math.isfinite(delay) or not 0<=delay<=60:
+                        raise ValueError("unsupported market delay")
+                    latency=max(delay,args.latency_seconds)
+                    time.sleep(latency)
+                    refreshed=market_by_slug(pick["slug"])
+                    if not refreshed: raise ValueError("market missing at fill time")
+                    book=api.book(rec["asset_id"])
+                    rec=ledger.fill(rec["id"],refreshed,book,time.time(),latency,args.fee_bps)
+                except Exception as exc:
+                    rec=ledger.reject(rec["id"],f"simulation failed: {exc}")
+            if created:
+                with open(args.file,"a") as f:
+                    f.write(json.dumps({"signal_id":rec["id"],"logged_at":datetime.fromtimestamp(now,timezone.utc).isoformat(),
+                        "decision":rec["decision"],"pick":pick,"status":rec["status"],"mode":"PAPER_ONLY"})+"\n")
+            result={"created":created,"database":path,"signal":rec}
+            if not args.json:
+                print(format_pick(pick))
+                print(f"Paper ledger: {rec['status']} ({rec['reason'] or 'recorded'}); no real order placed.")
+                if rec["fill"]: print("Simulated fill:",rec["fill"])
+                return
+        elif args.action=="sample":
+            result=ledger.sample(api)
+        elif args.action=="settle":
+            result=ledger.settle(api)
+        elif args.action=="evaluate":
+            result={"sampling":ledger.sample(api),"settlement":ledger.settle(api),"report":ledger.report()}
+        elif args.action=="export":
+            if not args.out: raise ValueError("paper export requires --out FILE.csv")
+            ledger.export_csv(args.out)
+            result={"exported":args.out}
+        elif args.action=="validate":
+            result=ledger.validate()
+        elif args.action=="list":
+            result=ledger.report()["rows"]
+        else:
+            result=ledger.report()
+        if args.json or not isinstance(result,dict):
+            print(json.dumps(result,indent=2))
+        else:
+            print(json.dumps(result,indent=2))
 
 
 def normalize_markets(rows):
@@ -510,11 +580,17 @@ def main(argv=None):
     ln.add_argument("--period",choices=["day","week","month","all"],default="month")
     ln.add_argument("--limit",type=int,default=500); ln.add_argument("--min-usd",type=float,default=5000)
     ln.add_argument("--max-price",type=float,default=0.85); ln.add_argument("--delay-minutes",type=float,default=5)
+    ln.add_argument("--db",help="optional SQLite ledger for observed delayed-quote replay")
     ln.add_argument("--json",action="store_true"); ln.add_argument("--csv",action="store_true"); ln.add_argument("--out")
     pp = sub.add_parser("paper",help="Paper-trade log: log picks, evaluate markouts/calibration")
-    pp.add_argument("action",choices=["log","list","evaluate"])
+    pp.add_argument("action",choices=["log","list","evaluate","sample","settle","report","performance","validate","export"])
     pp.add_argument("--file",default=PAPER_DEFAULT); pp.add_argument("--bankroll",type=float,default=100.0)
     pp.add_argument("--limit",type=int,default=50); pp.add_argument("--json",action="store_true")
+    pp.add_argument("--db",help="SQLite paper ledger (default paper.sqlite3)")
+    pp.add_argument("--latency-seconds",type=float,default=5)
+    pp.add_argument("--fee-bps",type=float,help="explicit flat fee assumption for simulation, not an exchange fee quote")
+    pp.add_argument("--out",help="CSV output file for paper export")
+    cp = add("coverage","Audit field completeness for sampled active markets"); cp.set_defaults(limit=200)
     args = p.parse_args(argv)
     try:
         if args.cmd in ("markets","signals","summary"):
@@ -561,9 +637,20 @@ def main(argv=None):
             if args.top and not wallet:
                 lb = leaderboard(1,args.period,"PNL",args.category)
                 wallet = lb[0].get("user_id") if lb else None
-                print(f"Top {args.category}/{args.period} wallet: {lb[0].get('user_name') if lb else '?'} {wallet}")
-            trades = wallet_trades(wallet,args.limit) if wallet else recent_trades(args.limit,0)
+                if not (args.json or args.csv or args.out): print(f"Top {args.category}/{args.period} wallet: {lb[0].get('user_name') if lb else '?'} {wallet}")
+                if not wallet: raise ValueError("leaderboard returned no wallet identifier")
+            if wallet:
+                trades, complete = PublicData(fetch).wallet_history(wallet,args.limit)
+                for t in trades: t["notional_usd"]=_f(t.get("size"))*_f(t.get("price"))
+            else:
+                trades, complete = recent_trades(args.limit,0), False
             result = lane_stats(trades,args.min_usd,args.max_price,args.delay_minutes)
+            result["observed_exposure"]=wallet_exposure(trades,classify_category,args.min_usd)
+            if args.db:
+                with Ledger(args.db) as ledger:
+                    result["recorded_delay_replay"]=ledger.delayed_wallet_markouts(result["observed_exposure"]["accumulation_events"],args.delay_minutes)
+            result["pagination_exhausted"]=complete
+            result["history_note"]="Cursor exhaustion is not proof of complete account inventory; no transfers or prior positions included."
             if args.json or args.out: export(result,"json",args.out); return 0
             if args.csv: export(result["categories"],"csv",args.out); return 0
             print(f"Lane stats from {len(trades)} trades" + (f" wallet {wallet}" if wallet else " (recent overall)"))
@@ -572,31 +659,15 @@ def main(argv=None):
             print(f"Copy-eligible (BUY >={fmt_money(args.min_usd)}, <={args.max_price}, one per game): {len(result['copy_eligible_trades'])}")
             for t in result["copy_eligible_trades"][:10]:
                 print(f"  {fmt_money(t['notional_usd'])} {t['outcome']} @ {t['price']} -> sim copy @ {t['sim_copy_price_after_delay']} after {args.delay_minutes}min delay  [{t['category']}] {t['title']}")
-            print(result["delay_simulation"]["note"]); print(result["note"]); print(DISCLAIMER)
+            print(f"Observed net exposure: {len(result['observed_exposure']['positions'])} asset positions, {len(result['observed_exposure']['accumulation_events'])} cumulative threshold crossings.")
+            if args.db: print(f"Recorded delayed quote matches: {result['recorded_delay_replay']['observed']}")
+            print(result["history_note"]); print(result["delay_simulation"]["note"]); print(result["note"]); print(DISCLAIMER)
         elif args.cmd == "paper":
-            if args.action == "log":
-                if args.bankroll <= 0: print("Error: --bankroll must be > 0",file=sys.stderr); return 2
-                rows = top_markets(args.limit)
-                try: trades = recent_trades(100,500)
-                except Exception: trades = []
-                pick = pick_candidate(rows,trades,args.bankroll)
-                rec = paper_log(pick,args.file)
-                print(format_pick(pick)); print(f"Logged {rec['decision']} to {args.file} (paper only, no trade placed)")
-            elif args.action == "list":
-                recs = paper_read(args.file)
-                if args.json: print(json.dumps(recs,indent=2))
-                elif not recs: print(f"No paper records in {args.file}. Run: python3 main.py paper log")
-                else:
-                    for r in recs:
-                        pk = r.get("pick") or {}
-                        print(f"{r.get('logged_at')} {r.get('decision')} {pk.get('side','')} {pk.get('question','')} entry {pk.get('entry_price','')}")
-            else:
-                result = paper_evaluate(paper_read(args.file))
-                if args.json: print(json.dumps(result,indent=2)); return 0
-                if not result["rows"]: print(f"No paper records in {args.file}. Run: python3 main.py paper log")
-                for r in result["rows"]: print(r)
-                for c in result["calibration"]: print(f"calibration {c['bucket']}: n={c['n']} model {c['avg_model_prob']} realized {c['realized_win_rate']}")
-                print(result["note"]); print(DISCLAIMER)
+            paper_command(args)
+        elif args.cmd == "coverage":
+            result=coverage_report(top_markets(args.limit),time.time())
+            if args.csv: export(result["markets"],"csv",args.out)
+            else: export(result,"json",args.out)
         elif args.cmd == "watch":
             cfg = load_config(args.config)
             watch(args.limit, args.interval or cfg["interval_seconds"], args.threshold if args.threshold is not None else cfg["move_threshold_pts"], args.iterations, cfg["watchlist"])

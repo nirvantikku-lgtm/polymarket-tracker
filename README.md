@@ -23,7 +23,7 @@ python3 main.py liquidity --limit 200               # neglected-market scanner
 python3 main.py lanes --top --category sports       # wallet lane stats (paper only)
 python3 main.py lanes --wallet 0x... --delay-minutes 5
 python3 main.py paper log                           # log today's pick / NO_TRADE
-python3 main.py paper evaluate                      # markouts + calibration
+python3 main.py paper evaluate                      # sample + settle + report
 python3 main.py markets --csv --out markets.csv     # CSV/JSON export (--json too)
 python3 main.py whales --json --out whales.json
 ```
@@ -50,21 +50,22 @@ stop (-7pts) / 1h re-evaluation rules, and a stake suggestion of
 > "No eligible candidate" is a valid result. Check legality/age rules, live
 > ask, fees and slippage yourself. The tool never trades.
 
-## v0.3 — measurement first, gates, no-signal allowed
+## v0.4 — measurement first, gates, no-signal allowed
 
 Design rule (from external redesign reviews): **log and measure before
 believing any signal.** Complexity without calibration is decoration.
 
-- **`pick` v2 EV gates**: conservative model probability = entry + 50%-shrunk
+- **`pick` v2 EV gates**: uncalibrated heuristic probability = entry + 50%-shrunk
   momentum/whale edge − half-spread − 1pt costs. All deterministic gates must
-  pass (score ≥60, EV ≥3% after costs, spread ≤0.03, liquidity ≥$50k,
+  pass (score ≥60, heuristic EV ≥3% after assumed buffers, spread ≤0.03, liquidity ≥$50k,
   volume ≥$100k, |1h move| ≤15pts — no chasing, entry 10–85¢, resolution
   rules fields present) or the output is **NO TRADE** with the failed gates
   listed and stake $0. No signal is a valid signal.
-- **`paper log/list/evaluate`**: appends every pick *and* NO_TRADE to
-  `paper_log.jsonl`; evaluate computes markouts (CLV proxy vs current price),
-  resolved win/loss, and calibration buckets (model prob vs realized).
-  Log ≥100 paper picks before trusting any of it. Paper only, never trades.
+- **`paper`**: SQLite ledger of both candidates and NO_TRADE decisions, with
+  verified identity, depth-based hypothetical fills and explicit resolution.
+  Old JSONL observations import without fabricated fills; see below.
+  The 100 independent settled-event milestone is a data-collection minimum,
+  **not evidence of positive expected value**.
 - **`arb`**: negRisk multi-outcome groups; buy-all-Yes if ΣbestAsk < 1,
   sell-all if ΣbestBid > 1, edge shown after a fee buffer. Legs without a
   real bid/ask are excluded (mid-price fallback would fake arbs). Augmented
@@ -79,18 +80,74 @@ believing any signal.** Complexity without calibration is decoration.
   **Paper only.** Trade history alone does not prove a lane is profitable;
   picking the best wallet/category after the fact is selection bias.
 
-### Roadmap (not built yet, in order)
+### Paper research workflow (v0.4)
 
-1. Scheduled paper logging (daily `paper log`) → 100+ samples → calibration
-   report; kill or reweight signal components that don't calibrate.
-2. True CLV: snapshot price at fixed horizons (1h/close) instead of
-   evaluate-time markout; order-book depth snapshots for microstructure
-   (imbalance, depth-at-best) instead of best bid/ask only.
-3. Wallet lane PnL from resolved positions (needs positions API / on-chain
-   settlement), walk-forward lane selection to avoid selection bias.
-4. Backtester with realistic fills (spread + slippage + delay), no
-   lookahead; report drawdown, not just ROI.
-5. Alerts bot / dashboard only after 1–4 show something real.
+```bash
+python3 main.py coverage --limit 200 --json
+python3 main.py paper log --bankroll 100 --latency-seconds 5
+python3 main.py paper sample
+python3 main.py paper settle
+python3 main.py paper report --json
+python3 main.py paper validate --json
+python3 main.py paper export --out paper_report.csv
+python3 main.py lanes --wallet 0x... --db paper.sqlite3 --json
+```
+
+- SQLite (`paper.sqlite3`) is authoritative. `paper_log.jsonl` is a
+  compatibility mirror; previous JSONL files import as observations only.
+  Use `--db other.sqlite3 --file other.jsonl` to isolate experiments. The
+  paper bankroll is fixed at initialization; use a separate database to reset.
+- Run `paper log` periodically (e.g. every five minutes); schedule
+  `paper sample` separately at least every 15–30 seconds if API limits permit,
+  and `paper settle` periodically. No scheduler/daemon is installed by this
+  release. A five-minute poll cannot reliably measure one-minute markouts.
+- Fills consume displayed ask levels at a fresh quote received after a modeled
+  delay. They enforce a price ceiling, minimum order threshold, fee-inclusive
+  budget, one simultaneous position per event, and the 2% initial-bankroll
+  cap. A signal with missing rules, asset identity, fresh quote, or verified
+  fee status fails closed. Fee-enabled/unknown markets require an explicitly
+  labeled flat-bps stress assumption (`--fee-bps`); it is not the actual fee
+  curve. Source and receipt times are logged. Displayed liquidity is not
+  guaranteed to fill in reality, and polling misses intermediate moves.
+- Settlement requires an explicitly resolved token with a matching identity
+  and final payout. Prices at 0.99 or 0.01 do not imply resolution. +10/-7
+  point levels remain logged heuristic annotations, **not simulated stop
+  executions**; the primary P&L cohort is buy-and-hold-to-resolution.
+- Report: realized P&L, ROI on settled costs, win rate, cash, realized-only
+  drawdown, Brier scores against the logged Gamma price proxy, calibration
+  buckets, 1m/5m/1h/24h quote windows and scheduled pre-event snapshots.
+  Average executable markout values consume available bid depth; insufficient
+  depth stays missing. Pre-event is a close proxy, not verified true CLV.
+  No backfilling missing windows. Open-position risk is not captured by
+  realized-only drawdown.
+- Coverage audits only the scanned market sample: identity, rules/source
+  fields, status, timestamp and prices, not exhaustive coverage or semantic
+  adjudication. Every scan stores heuristic scores and audit findings.
+- Wallet pages are cursor-paginated/deduplicated with a bounded scan;
+  net shares and gross buy/sell flow reflect observed trades, not full
+  account positions, transfers, hedges or profitability. Optional delayed
+  quote replay makes comparisons only when an actual quote is recorded in
+  the target window. The old assumed-drift simulation remains explicitly
+  labeled a stress scenario. No leaderboard rank constitutes an edge.
+
+### Next milestones (not built yet)
+
+1. Run prospective collection; verify API contracts and monitor data gaps.
+   Freeze model version, split by time and underlying event, hold out a future
+   period; count independent resolved events, not log lines. Report intervals
+   for Brier skill, ROI, and CLV, with event-level bootstrap and category slices.
+2. Capture true pre-close quotes and rules changes via resilient websocket
+   ingestion, reconstruct books with sequence/gap handling, and add marked
+   equity drawdown and a separate executable exit-simulation cohort.
+3. Record wallet first-seen times, complete position/transfer/settlement
+   accounting, and prospective delayed follower fills. Freeze wallet selection
+   before testing; compare against market-price baseline and matched controls.
+4. Build walk-forward replay with execution stress, chronological train/
+   calibration/test folds, independent event grouping, and feature ablations.
+   Do not tune repeatedly on the same holdout or treat 100 observations as
+   proof of profitability.
+5. Dashboard/alerts and data product; no real-money order submission in
+   this repository. AI summaries are not independent market probabilities.
 
 ## Optional AI summary (bring your own key)
 
@@ -123,7 +180,8 @@ leaderboard PnL is survivorship-biased, AI summaries can hallucinate.
 ## APIs
 
 Gamma `gamma-api.polymarket.com/markets`, `/events`, `/public-search`;
-Data `data-api.polymarket.com/v2/leaderboard`, `/v2/trades`. Respect rate limits;
+Data `data-api.polymarket.com/v2/leaderboard`, `/v2/trades`,
+`/v2/tokens`; CLOB `clob.polymarket.com/book` (public GET only). Respect rate limits;
 poll no faster than ~30-60s.
 
 ## Tests
