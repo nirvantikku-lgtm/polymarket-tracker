@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Polymarket Tracker v0.7 - live, read-only. No trading, not financial advice."""
+"""Polymarket Tracker v0.8 - live, read-only. No trading, not financial advice."""
 import argparse, csv, io, json, os, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -623,6 +623,12 @@ def paper_command(args):
             if not args.out: raise ValueError("paper backup requires --out destination.sqlite3")
             print(json.dumps(backup_database(ledger,args.out),indent=2))
             return
+        if args.action in ("study-start","study-report"):
+            from study import start_study, study_reports
+            result=(start_study(ledger,args.study_strategy,args.study_days,args.study_followup_days,args.study_mode)
+                    if args.action=="study-start" else study_reports(ledger,args.study_strategy))
+            print(json.dumps(result,indent=2))
+            return
         migration=ledger.import_legacy(args.file)
         if migration["invalid"]:
             print(f"Skipped {migration['invalid']} invalid legacy records",file=sys.stderr)
@@ -816,7 +822,7 @@ def main(argv=None):
     ln.add_argument("--db",help="optional SQLite ledger for observed delayed-quote replay")
     ln.add_argument("--json",action="store_true"); ln.add_argument("--csv",action="store_true"); ln.add_argument("--out")
     pp = sub.add_parser("paper",help="Paper-trade log: log picks, evaluate markouts/calibration")
-    pp.add_argument("action",choices=["log","run","list","evaluate","sample","settle","report","performance","validate","forecast","stream","stream-report","health","backup","replay","odds-compare","export"])
+    pp.add_argument("action",choices=["log","run","list","evaluate","sample","settle","report","performance","validate","forecast","stream","stream-report","health","backup","replay","odds-compare","study-start","study-report","export"])
     pp.add_argument("--file",default=PAPER_DEFAULT); pp.add_argument("--bankroll",type=float,default=100.0)
     pp.add_argument("--limit",type=int,default=50); pp.add_argument("--json",action="store_true")
     pp.add_argument("--db",help="SQLite paper ledger (default paper.sqlite3)")
@@ -836,6 +842,10 @@ def main(argv=None):
     pp.add_argument("--replay-budget",type=float,default=2)
     pp.add_argument("--odds-file",help="CSV of externally observed paired decimal odds")
     pp.add_argument("--odds-max-age",type=int,default=120)
+    pp.add_argument("--study-strategy",help="exact immutable shadow strategy version")
+    pp.add_argument("--study-days",type=int,default=30)
+    pp.add_argument("--study-followup-days",type=int,default=30)
+    pp.add_argument("--study-mode",choices=["raw","shrink"],default="raw")
     cp = add("coverage","Audit field completeness for sampled active markets"); cp.set_defaults(limit=200)
     args = p.parse_args(argv)
     try:

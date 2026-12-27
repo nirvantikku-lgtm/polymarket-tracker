@@ -275,3 +275,22 @@ or epoch seconds and the exact audited rules hash. Set match_verified=true
 only after manually verifying settlement terms, time, line, push/void
 treatment and event identity. Group shared feed/ownership sources together.
 Do not substitute synthetic data for live odds.
+
+## v0.8: Preregistered future-only accuracy studies
+
+```bash
+python main.py paper study-start --study-strategy v0.5-book-microprice-shadow
+python main.py paper study-report --study-strategy v0.5-book-microprice-shadow
+```
+
+Default: 30 days of enrollment, 30 days of settlement follow-up, raw forecast
+versus midpoint. Use `--study-mode shrink` only when at least 100 prior binary
+outcomes were verified before registration. One locked study per strategy
+version; study reports withhold interim scores, including from the standard
+forecast report. Keep running the separate paper collection process.
+The final report is frozen after the deadline and counts unresolved, fractional,
+and late payouts separately. A minimum of 100 binary events, 80% binary
+coverage, and 14 observed UTC days is required before reporting positive
+research evidence. A day-block bootstrap is exploratory, not proof of
+independence or profitability. Do not restart or rename a strategy to
+discard disappointing results.

@@ -117,3 +117,26 @@ mismatches and stale/future timestamps. This is a shadow probability
 benchmark, not a trading signal. Group independence and exact settlement
 matching require operator audit. See Clarke et al. (2017), "Adjusting
 Bookmaker's Odds to Allow for Overround", doi:10.11648/j.ajss.20170506.12.
+
+## v0.8 preregistered future-only study
+
+Choose the fixed strategy version, entry window, settlement deadline, and
+raw/shrink mode before new observations. Shrinkage uses a five-point grid
+and only pre-registration verified labels (at least 100) to choose alpha:
+p' = midpoint + alpha * (model - midpoint). Persist the protocol, timestamps,
+training hash, alpha and primary metric; SQLite constraints reject ordinary
+modification/deletion of the study and frozen forecasts. This is local
+integrity, not tamper-proof storage. Final scoring includes only binary
+labels verified before the locked deadline. Enrollment includes every
+frozen forecast in the interval, regardless of whether it resolved.
+The primary statistic is the paired Brier loss difference, with an
+exploratory UTC-day cluster bootstrap of 2,000 resamples. Minimum cohort
+requirements are 100 verified binary events, 80% of enrolled forecasts,
+and 14 observed UTC days. These are engineering gates, not statistical
+power guarantees. Positive evidence requires the upper interval bound
+below zero. Correlated cross-day events and multiple tested strategies
+still limit inference. Report missing/late/fractional outcomes, coverage,
+and cohort hash, and persist the final result without recomputation.
+No automatic trade promotion. Do not tune on direct database access or
+public outcomes during the study. A paper P&L study still needs separate
+fee-aware execution and verified settlement.

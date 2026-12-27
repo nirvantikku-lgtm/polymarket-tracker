@@ -193,9 +193,18 @@ class Ledger:
     def forecast_report(self):
         from validation import prospective_report
         cohorts={}
+        locked={}
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='forecast_studies'").fetchone():
+            locked={r["strategy"]:(r["created_at"],r["enroll_until"]) for r in self.db.execute(
+                "SELECT * FROM forecast_studies WHERE final_report IS NULL")}
+        withheld=0
         for r in self.db.execute("SELECT * FROM shadow_forecasts ORDER BY observed_at,event_id"):
+            interval=locked.get(r["strategy"])
+            if interval and interval[0]<=r["observed_at"]<interval[1]:
+                withheld+=1
+                continue
             cohorts.setdefault(r["strategy"],[]).append(dict(r))
-        return {"forecasts":sum(len(v) for v in cohorts.values()),"cohorts":{k:prospective_report(v) for k,v in cohorts.items()},
+        return {"forecasts":sum(len(v) for v in cohorts.values())+withheld,"locked_forecasts":withheld,"cohorts":{k:prospective_report(v) for k,v in cohorts.items()},
                 "note":"Forecasts are not paper fills and never count toward the 100-settled-fill milestone."}
 
     def previously_filled_events(self):
