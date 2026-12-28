@@ -79,3 +79,16 @@ class Forward(unittest.TestCase):
         self.assertEqual(report(self.db)["walk_forward"]["blend"]["n"],0)
         self.db.execute("UPDATE predictions SET frozen=? WHERE event='50'",(T+51,))
         self.assertEqual(report(self.db)["walk_forward"]["blend"]["n"],1)
+
+    def test_missing_change_is_not_zero(self):
+        del self.m["oneHourPriceChange"]
+        self.assertEqual(self.scan(), {"missing_hourly_change":1})
+        self.api.book.assert_not_called()
+
+    def test_invalid_change(self):
+        self.m["oneHourPriceChange"]="nan"
+        self.assertEqual(self.scan(), {"invalid_hourly_change":1})
+
+    def test_stale_book_reason(self):
+        self.book["timestamp"]=T-31
+        self.assertEqual(self.scan(), {"stale or missing order-book timestamp":1})
