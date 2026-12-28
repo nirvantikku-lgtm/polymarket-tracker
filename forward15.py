@@ -63,8 +63,9 @@ def report(db):
 
 
 def capture(db, markets, api, odds=(), clock=time.time):
-    counts = Counter()
+    counts = Counter(enrolled=0)
     for m in markets:
+        counts["evaluated"] += 1
         try:
             now = clock()
             start = epoch(m.get("gameStartTime"))
@@ -103,7 +104,9 @@ def capture(db, markets, api, odds=(), clock=time.time):
             bids, asks = validate_book(book,asset,condition,now)
             source = epoch(book["timestamp"])
             if source > now or now >= start or asks[0][0]-bids[0][0] > Decimal(".03"):
-                counts["timing_or_spread"] += 1
+                reason = ("future_book" if source > now else
+                          "started_during_fetch" if now >= start else "spread_over_3pts")
+                counts[reason] += 1
                 continue
             mid = float((bids[0][0]+asks[0][0])/2)
             if existing:
