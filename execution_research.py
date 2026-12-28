@@ -136,7 +136,7 @@ CREATE TABLE IF NOT EXISTS execution_runs (
 CREATE TABLE IF NOT EXISTS shadow_comparisons (
  id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES execution_runs(id),
  event_id TEXT NOT NULL, market_id TEXT NOT NULL, event_timestamp REAL NOT NULL,
- strategy TEXT NOT NULL, decision TEXT NOT NULL, outcome TEXT, probability REAL,
+ strategy TEXT NOT NULL, decision TEXT NOT NULL, original_decision TEXT NOT NULL DEFAULT 'REJECT', outcome TEXT, probability REAL,
  market_baseline REAL, model_edge REAL, net_edge REAL, rejection_reason TEXT,
  quote_source_timestamp REAL, quote_receipt_timestamp REAL, network_latency REAL,
  quote_age REAL, retry_count INTEGER NOT NULL, unchanged_book INTEGER NOT NULL,
@@ -168,6 +168,20 @@ class ExecutionResearchStore:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        # Backward-compatible execution research migration.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {
+                r[1] for r in self.db.execute(
+                    "PRAGMA table_info(shadow_comparisons)"
+                )
+            }
+            if "original_decision" not in columns:
+                self.db.execute(
+                    "ALTER TABLE shadow_comparisons "
+                    "ADD COLUMN original_decision TEXT"
+                )
+
 
     def close(self): self.db.close()
     def __enter__(self): return self
@@ -200,13 +214,13 @@ class ExecutionResearchStore:
         try:
             for strategy, decision, signal in prepared:
                 self.db.execute("""INSERT INTO shadow_comparisons
-                    (run_id,event_id,market_id,event_timestamp,strategy,decision,outcome,probability,
+                    (run_id,event_id,market_id,event_timestamp,strategy,decision,original_decision,outcome,probability,
                      market_baseline,model_edge,net_edge,rejection_reason,quote_source_timestamp,
                      quote_receipt_timestamp,network_latency,quote_age,retry_count,unchanged_book,
                      shares,cost,fees,slippage,payload)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (run_id, str(event_id), str(market_id), ts, strategy, decision,
-                     signal.get("outcome"), _optional_float(signal.get("probability")),
+                     str(signal.get("original_decision", decision)).upper(), signal.get("outcome"), _optional_float(signal.get("probability")),
                      _optional_float(signal.get("market_baseline")), _optional_float(signal.get("model_edge")),
                      _optional_float(signal.get("net_edge")), signal.get("rejection_reason"),
                      _optional_float(signal.get("quote_source_timestamp")),
