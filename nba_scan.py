@@ -70,4 +70,4 @@ if __name__ == "__main__":
     print(json.dumps(stats,indent=2),flush=True)
     if markets:
         with closing(connect(args.folder)) as db:
-            print(json.dumps(capture(db,markets[:100],PublicData(fetch),odds),indent=2))
+            print(json.dumps(capture(db,markets,PublicData(fetch),odds),indent=2))
