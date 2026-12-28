@@ -82,13 +82,26 @@ class Forward(unittest.TestCase):
 
     def test_missing_change_is_not_zero(self):
         del self.m["oneHourPriceChange"]
-        self.assertEqual(self.scan(), {"missing_hourly_change":1})
+        self.assertEqual(self.scan(), {"evaluated":1,"enrolled":0,"missing_hourly_change":1})
         self.api.book.assert_not_called()
 
     def test_invalid_change(self):
         self.m["oneHourPriceChange"]="nan"
-        self.assertEqual(self.scan(), {"invalid_hourly_change":1})
+        self.assertEqual(self.scan(), {"evaluated":1,"enrolled":0,"invalid_hourly_change":1})
 
     def test_stale_book_reason(self):
         self.book["timestamp"]=T-31
-        self.assertEqual(self.scan(), {"stale or missing order-book timestamp":1})
+        self.assertEqual(self.scan(), {"evaluated":1,"enrolled":0,"stale or missing order-book timestamp":1})
+
+    def test_wide_spread(self):
+        self.book["asks"][0]["price"]=".54"
+        self.assertEqual(self.scan()["spread_over_3pts"],1)
+
+    def test_full_game_list(self):
+        markets=[dict(self.m,events=[dict(id=str(i))],conditionId=str(i)) for i in range(112)]
+        for m in markets[:-1]:
+            m.pop("oneHourPriceChange")
+        self.book["market"]="111"
+        stats=capture(self.db,markets,self.api,self.odds,lambda:T)
+        self.assertEqual(stats["evaluated"],112)
+        self.assertEqual(stats["enrolled"],1)
