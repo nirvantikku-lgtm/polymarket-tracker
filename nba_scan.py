@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from contextlib import closing
 import json
+import re
 import time
 from urllib.parse import urlencode
 
@@ -31,6 +32,11 @@ def discover(get, now, pages=10):
                 if str(raw.get("sportsMarketType")).lower() != "moneyline":
                     stats["other_or_unknown_type"] += 1
                     continue
+                # Normalize Gamma hour-only UTC offsets for older Python parsers.
+                stamp = raw.get("gameStartTime")
+                if isinstance(stamp, str) and re.fullmatch(
+                        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?[+]00", stamp):
+                    raw = dict(raw, gameStartTime=stamp + ":00")
                 start = epoch(raw.get("gameStartTime"))
                 if not start or start <= now:
                     stats["missing_or_started"] += 1
