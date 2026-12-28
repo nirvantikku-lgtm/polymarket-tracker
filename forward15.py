@@ -84,7 +84,17 @@ def capture(db, markets, api, odds=(), clock=time.time):
                 if start-now <= 300:
                     counts["too_late"] += 1
                     continue
-                change = float(m["oneHourPriceChange"])
+                raw_change = m.get("oneHourPriceChange")
+                if raw_change is None:
+                    counts["missing_hourly_change"] += 1
+                    continue
+                try:
+                    change = float(raw_change)
+                    if not math.isfinite(change) or isinstance(raw_change, bool):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    counts["invalid_hourly_change"] += 1
+                    continue
                 if not .02 < abs(change) <= .15:
                     counts["outside_momentum_experiment"] += 1
                     continue
@@ -123,7 +133,12 @@ def capture(db, markets, api, odds=(), clock=time.time):
             counts["enrolled"] += cur.rowcount
             counts[ext.get("reason","sportsbook_matched")] += cur.rowcount
         except (ValueError,TypeError,KeyError,ArithmeticError,OSError,AttributeError) as exc:
-            counts["skipped_"+type(exc).__name__] += 1
+            reason = str(exc)
+            if reason in {"stale or missing order-book timestamp", "empty or crossed book",
+                          "order-book identity mismatch", "missing book levels", "invalid order book level"}:
+                counts[reason] += 1
+            else:
+                counts["skipped_"+type(exc).__name__] += 1
     return dict(counts)
 
 
