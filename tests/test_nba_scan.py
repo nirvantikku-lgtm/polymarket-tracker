@@ -25,3 +25,11 @@ class Discovery(unittest.TestCase):
         self.assertFalse(rows)
         self.assertEqual(stats["pages"],2)
         self.assertEqual(stats["missing resolution source"],2)
+
+    def test_gamma_short_utc_offset_survives_capture_input(self):
+        from research import epoch
+        now=1798483981
+        m=dict(M,updatedAt=now,gameStartTime="2027-01-10 23:00:00+00")
+        rows,_=discover(Mock(return_value=dict(events=[dict(id="e",markets=[m])])),now)
+        self.assertEqual(rows[0]["gameStartTime"],"2027-01-10 23:00:00+00:00")
+        self.assertEqual(epoch(rows[0]["gameStartTime"]),epoch("2027-01-10T23:00:00Z"))
