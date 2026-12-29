@@ -1,0 +1,79 @@
+# Local or VPS deployment ONLY; nothing accesses a wallet or order endpoint.
+# The named volume is persistent on the host. Do not run down --volumes without
+# a verified backup; this would delete the research history.
+services:
+  paper:
+    build: .
+    image: polymarket-paper:local
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","main.py","paper","run","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--limit","200","--max-candidates","5","--interval-seconds","60"]
+    healthcheck:
+      test: ["CMD","python","main.py","paper","health","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--require-fresh","scan"]
+      interval: 60s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+  lab:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["lab"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","lab.py","run","--directory","/data/lab","--bankroll","500","--limit","300","--max-candidates","5","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
+  arb-research:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["arb"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","arb_lab.py","run","--db","/data/arb-lab.sqlite3","--limit","300","--conditions","24","--latency","5","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
+  smart-money:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["smart-money"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","smart_money.py","run","--db","/data/smart-money.sqlite3","--limit","50","--trades-limit","500","--min-trades","10","--min-conditions","3","--copy-notional","25","--latency","5","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
+  sports-odds:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["sports-odds"]
+    restart: unless-stopped
+    environment:
+      - ODDS_API_KEY=${ODDS_API_KEY:-}
+    volumes:
+      - paper-data:/data
+    command: ["python","sports_odds.py","run","--db","/data/sports-odds.sqlite3","--limit","200","--notional","25","--min-books","2","--max-odds-age","120","--min-edge","0.02","--fee-bps","100","--interval","60"]
+    security_opt:
+      - no-new-privileges:true
+  stream:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["stream"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","main.py","paper","stream","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--limit","60","--stream-assets","12","--stream-seconds","900","--sample-seconds","5"]
+    healthcheck:
+      test: ["CMD","python","main.py","paper","health","--db","/data/paper.sqlite3","--file","/data/paper_log.jsonl","--require-fresh","stream"]
+      interval: 60s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  paper-data:

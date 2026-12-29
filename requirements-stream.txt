@@ -1,0 +1,2 @@
+# Optional. REST paper tracker continues to run on Python stdlib alone.
+websockets>=14,<17
