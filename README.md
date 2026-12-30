@@ -57,7 +57,7 @@ Copy `tracker.settings.example.json` to `tracker.settings.json` and set `TRACKER
 ### Development checks
 
 ```sh
-python3 -m pip install ruff mypy
+python3 -m pip install -r requirements-dev.txt
 ruff check .
 mypy
 python3 -m unittest discover -s tests

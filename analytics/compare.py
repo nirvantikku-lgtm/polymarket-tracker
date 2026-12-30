@@ -1,6 +1,7 @@
 """Replay first decisions on the same event, with identical quote and fee rules."""
 
 import argparse
+from typing import TypedDict
 import json
 from collections import defaultdict, Counter
 from decimal import Decimal as D
@@ -12,7 +13,17 @@ from strategies.signals import decisions
 from strategy_audit import _bootstrap_event_roi
 
 
-def leg(rows, a, fee, latency, horizon):
+class ReplayResult(TypedDict, total=False):
+    status: str
+    cost: float
+    pnl: float
+    entered: float
+    exited: float
+    event_id: str
+    settled: bool
+
+
+def leg(rows, a, fee, latency, horizon) -> ReplayResult:
     entry = later_quote(rows, a, a["sampled_at"] + latency, 10)
     if entry is None:
         return {"status": "entry_missing"}
@@ -22,20 +33,20 @@ def leg(rows, a, fee, latency, horizon):
         )
     except ValueError:
         return {"status": "entry_rejected"}
-    result = dict(cost=float(buy["cash"]), entered=entry["sampled_at"])
+    result: ReplayResult = {"cost": float(buy["cash"]), "entered": entry["sampled_at"]}
     exit_row = later_quote(rows, entry, entry["sampled_at"] + horizon, 15)
     if exit_row is None:
-        return dict(result, status="exit_missing")
+        return {**result, "status": "exit_missing"}
     try:
         sell = exact_fill(levels(json.loads(exit_row["raw_book"]), "bids"), 5, fee, D(0), False)
     except ValueError:
-        return dict(result, status="exit_rejected")
-    return dict(
-        result,
-        status="closed",
-        pnl=float(D(sell["cash"]) - D(buy["cash"])),
-        exited=exit_row["sampled_at"],
-    )
+        return {**result, "status": "exit_rejected"}
+    return {
+        **result,
+        "status": "closed",
+        "pnl": float(D(sell["cash"]) - D(buy["cash"])),
+        "exited": exit_row["sampled_at"],
+    }
 
 
 def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
@@ -47,7 +58,7 @@ def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
     for r in sorted(rows, key=lambda r: (r["sampled_at"], r["id"])):
         books[r["asset_id"]].append(r)
         by_time[r["asset_id"], r["sampled_at"]] = r
-    results = defaultdict(list)
+    results: defaultdict[str, list[ReplayResult]] = defaultdict(list)
     skipped: Counter[str] = Counter()
     seen = set()
     for asset, quotes in books.items():
@@ -66,6 +77,7 @@ def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
         flags = decisions(a, first, other, signals)
         trade = leg(quotes, a, fee, latency, horizon)
         for name, flag in flags.items():
+            result: ReplayResult
             if flag is None:
                 result = {"status": "missing_signal"}
             elif not flag:
@@ -85,7 +97,9 @@ def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
                         result = dict(status="pair_exit_unmatched", cost=cost)
                     else:
                         result = dict(status="closed", cost=cost, pnl=trade["pnl"] + second["pnl"])
-            results[name].append(dict(result, event_id=event, settled=result["status"] == "closed"))
+            results[name].append(
+                {**result, "event_id": event, "settled": result["status"] == "closed"}
+            )
     output = {}
     baseline = {r["event_id"]: r for r in results["market"] if r["settled"]}
     for name, attempts in results.items():
