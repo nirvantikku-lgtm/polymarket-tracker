@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from decimal import Decimal, ROUND_DOWN
+from execution.quotes import execution_quote
 from paper import Ledger, DEFAULT_DB
 from research import PublicData, audit_market, epoch, wallet_exposure, validate_book, book_features
 
@@ -552,8 +553,9 @@ def execute_paper_cycle(ledger,api,args):
         time.sleep(max(0,now+latency-time.time()))
         market=market_by_slug(pick["slug"])
         if not market: raise ValueError("market missing at fill time")
-        book=api.book(rec["asset_id"])
-        return market,book,time.time()
+        trace=results[idx]["quote_attempts"]=[]
+        book,received=execution_quote(api,rec,market,latency,trace,time.time,time.sleep)
+        return market,book,received
     with ThreadPoolExecutor(max_workers=min(4,max(1,len(pending)))) as pool:
         futures=[pool.submit(quote,item) for item in pending]
         for item,future in zip(pending,futures):
@@ -687,8 +689,8 @@ def paper_command(args):
                     time.sleep(latency)
                     refreshed=market_by_slug(pick["slug"])
                     if not refreshed: raise ValueError("market missing at fill time")
-                    book=api.book(rec["asset_id"])
-                    rec=ledger.fill(rec["id"],refreshed,book,time.time(),latency,args.fee_bps)
+                    book,received=execution_quote(api,rec,refreshed,latency,[],time.time,time.sleep)
+                    rec=ledger.fill(rec["id"],refreshed,book,received,latency,args.fee_bps)
                 except Exception as exc:
                     rec=ledger.reject(rec["id"],f"simulation failed: {exc}")
             if created:

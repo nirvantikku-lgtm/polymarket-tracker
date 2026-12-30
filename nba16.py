@@ -215,6 +215,24 @@ def cycle(root,db,api):
         return scan(db,history,markets,json.loads(r["games"]),api,refresh=market_by_slug)
 
 
+def wait_for_feed(root, seconds=30, clock=time.time, sleep=time.sleep, monotonic=time.monotonic):
+    """Wake the waiting worker on a committed payload, never on a quota reservation."""
+    deadline = monotonic() + seconds
+    try:
+        with closing(reader(root / "nba-feed-v1.sqlite3")) as feed:
+            feed.execute("PRAGMA busy_timeout=100")
+            while monotonic() < deadline:
+                row = feed.execute(
+                    "SELECT at FROM calls WHERE games IS NOT NULL ORDER BY at DESC LIMIT 1"
+                ).fetchone()
+                if row and 0 <= clock() - row["at"] <= 120:
+                    return
+                sleep(max(0, min(1, deadline - monotonic())))
+    except sqlite3.Error:
+        # Preserve normal cadence on a missing or busy feed.
+        sleep(max(0, deadline - monotonic()))
+
+
 def lab_errors(root):
     for name in ("moderate","experimental","control"):
         with closing(reader(root/("lab-"+name+".sqlite3"))) as db:
@@ -258,7 +276,10 @@ def main():
             if not args.loop:
                 break
             n+=1
-            time.sleep(30)
+            if result.get("status") == "waiting for fresh feed":
+                wait_for_feed(root)
+            else:
+                time.sleep(30)
 
 
 if __name__=="__main__":

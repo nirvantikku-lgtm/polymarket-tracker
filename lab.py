@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from decimal import Decimal as D, ROUND_DOWN
 from hashlib import sha256
 from pathlib import Path
+from execution.quotes import execution_quote
 from paper import Ledger
 from lab_profiles import PROFILES
 from research import (PublicData,audit_market,book_features,decimal,epoch,fee_assumption,
@@ -105,24 +106,25 @@ def run_cycle(ledgers,api,markets,refresh,max_candidates=5,latency=5,clock=time.
                 elif created: res["rejected"][row["reason"] or row["status"]]+=1
             except (ValueError,TypeError,KeyError,ArithmeticError) as e:
                 res["rejected"][str(e)]+=1
-    def quote(item):
+    def quote(item,trace):
         _,_,p,row,delay=item
         sleep(max(0,row["observed_at"]+delay-clock()))
         m=refresh(p["slug"])
         if not m: raise ValueError("market missing at fill time")
-        b=api.book(row["asset_id"])
-        return m,b,clock()
+        b,received=execution_quote(api,row,m,delay,trace,clock,sleep)
+        return m,b,received
     # Network operations are parallel; SQLite remains on the caller thread.
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures=[pool.submit(quote,x) for x in pending]
-        for item,future in zip(pending,futures):
+        traces=[[] for _ in pending]
+        futures=[pool.submit(quote,x,trace) for x,trace in zip(pending,traces)]
+        for item,future,trace in zip(pending,futures,traces):
             name,l,p,row,delay=item; res=results[name]
             try:
                 m,b,at=future.result()
                 row=l.fill(row["id"],m,b,at,delay)
             except Exception as e:
                 row=l.reject(row["id"],str(e))
-            res["fills"].append({"signal_id":row["id"],"question":p["question"],"side":p["side"],
+            res["fills"].append({"signal_id":row["id"],"quote_attempts":trace,"question":p["question"],"side":p["side"],
                                  "status":row["status"],"reason":row["reason"],"fill":json.loads(row["fill"]) if row["fill"] else None})
             res["new_fills"]+=row["status"]=="filled"
             if row["status"]!="filled": res["rejected"][row["reason"] or row["status"]]+=1
