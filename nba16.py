@@ -12,7 +12,7 @@ import time
 from forward15 import score, settle
 from main import fetch, market_by_slug
 from nba_feed import match, compare
-from nba_scan import discover
+from nba_scan import discover, normalize_gamma_times
 from research import PublicData, audit_market, decimal, epoch, fee_assumption, simulate_buy, validate_book
 
 SCHEMA = """
@@ -91,6 +91,7 @@ def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep,refresh=N
             book=api.book(asset)
             now=clock()
             if refresh is not None:
+                refreshed=normalize_gamma_times(refreshed)
                 a_now=audit_market(refreshed,now)
                 if (not a_now["pass"]
                         or any(a_now[k]!=a_orig[k] for k in ("condition_id","event_id","asset_ids","outcomes","rules_hash"))):
@@ -140,6 +141,9 @@ def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep,refresh=N
                     if not refreshed:
                         counts["market_missing"]+=1
                         continue
+                    # The decision cannot predate receipt of the refreshed metadata.
+                    now=clock()
+                    refreshed=normalize_gamma_times(refreshed)
                     a_fresh=audit_market(refreshed,now)
                     new_start=epoch(refreshed.get("gameStartTime"))
                     if (not a_fresh["pass"] or not new_start
