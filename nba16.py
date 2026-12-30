@@ -130,8 +130,27 @@ def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep,refresh=N
                     continue
                 book=api.book(asset)
                 now=clock()
+                updated=epoch(m.get("updatedAt"))
+                if (updated is None or not 0<=now-updated<=180) and refresh is not None:
+                    slug=m.get("slug")
+                    if not slug:
+                        counts["missing_slug"]+=1
+                        continue
+                    refreshed=refresh(slug)
+                    if not refreshed:
+                        counts["market_missing"]+=1
+                        continue
+                    a_fresh=audit_market(refreshed,now)
+                    new_start=epoch(refreshed.get("gameStartTime"))
+                    if (not a_fresh["pass"] or not new_start
+                            or any(a_fresh[k]!=a[k] for k in ("condition_id","event_id","asset_ids","outcomes","rules_hash"))
+                            or abs(new_start-epoch(pair[0]["commence_time"]))>900):
+                        counts["market_changed"]+=1
+                        continue
+                    m,a,start=refreshed,a_fresh,new_start
+                    updated=epoch(m.get("updatedAt"))
                 cutoff=min(start,epoch(pair[0]["commence_time"]))
-                if cutoff-now<=300 or not 0<=now-epoch(m["updatedAt"])<=180:
+                if cutoff-now<=300 or updated is None or not 0<=now-updated<=180:
                     counts["timing_or_metadata"]+=1
                     continue
                 mid,cap=book_price(book,asset,condition,now)
