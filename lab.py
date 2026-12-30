@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from decimal import Decimal as D, ROUND_DOWN
 from hashlib import sha256
 from pathlib import Path
+from execution.metadata import execution_market
 from execution.quotes import execution_quote
 from paper import Ledger
 from lab_profiles import PROFILES
@@ -52,7 +53,7 @@ def make_pick(m,a,name,idx,book,now,budget):
 def trade_budget(ledger):
     return max(D(0),min(ledger.initial()*D(".012"),ledger.initial()*D(".02"),ledger.cash(),ledger.initial()*D(".10")-ledger.open_cost()))
 
-def run_cycle(ledgers,api,markets,refresh,max_candidates=5,latency=5,clock=time.time,sleep=time.sleep):
+def run_cycle(ledgers,api,markets,refresh,max_candidates=5,latency=5,clock=time.time,sleep=time.sleep,alternate=None):
     start=clock()
     audits=[(m,audit_market(m,start)) for m in markets]
     active=[(m,a) for m,a in audits if a["pass"]]
@@ -101,30 +102,30 @@ def run_cycle(ledgers,api,markets,refresh,max_candidates=5,latency=5,clock=time.
                 if not math.isfinite(delay) or not 0<=delay<=60: raise ValueError("unsupported market delay")
                 row,created=l.record(p,at,m,strategy=strategy,slot_seconds=60)
                 if created and row["status"]=="pending":
-                    pending.append((name,l,p,row,max(latency,delay)))
+                    pending.append((name,l,p,row,max(latency,delay),m))
                     l.remember_book(row,b,at)
                 elif created: res["rejected"][row["reason"] or row["status"]]+=1
             except (ValueError,TypeError,KeyError,ArithmeticError) as e:
                 res["rejected"][str(e)]+=1
-    def quote(item,trace):
-        _,_,p,row,delay=item
+    def quote(item,trace,metadata):
+        _,ledger,_,row,delay,original=item
         sleep(max(0,row["observed_at"]+delay-clock()))
-        m=refresh(p["slug"])
-        if not m: raise ValueError("market missing at fill time")
+        m=execution_market(original,refresh,alternate,ledger.limits.max_data_age_seconds,metadata,clock)
         b,received=execution_quote(api,row,m,delay,trace,clock,sleep)
         return m,b,received
     # Network operations are parallel; SQLite remains on the caller thread.
     with ThreadPoolExecutor(max_workers=6) as pool:
         traces=[[] for _ in pending]
-        futures=[pool.submit(quote,x,trace) for x,trace in zip(pending,traces)]
-        for item,future,trace in zip(pending,futures,traces):
-            name,l,p,row,delay=item; res=results[name]
+        metadata_logs=[[] for _ in pending]
+        futures=[pool.submit(quote,*args) for args in zip(pending,traces,metadata_logs)]
+        for item,future,trace,metadata in zip(pending,futures,traces,metadata_logs):
+            name,l,p,row,delay,_=item; res=results[name]
             try:
                 m,b,at=future.result()
                 row=l.fill(row["id"],m,b,at,delay)
             except Exception as e:
                 row=l.reject(row["id"],str(e))
-            res["fills"].append({"signal_id":row["id"],"quote_attempts":trace,"question":p["question"],"side":p["side"],
+            res["fills"].append({"signal_id":row["id"],"quote_attempts":trace,"metadata_attempts":metadata,"question":p["question"],"side":p["side"],
                                  "status":row["status"],"reason":row["reason"],"fill":json.loads(row["fill"]) if row["fill"] else None})
             res["new_fills"]+=row["status"]=="filled"
             if row["status"]!="filled": res["rejected"][row["reason"] or row["status"]]+=1
@@ -158,14 +159,14 @@ def cli(args):
         print(json.dumps(report(args.directory),indent=2)); return
     if not 1<=args.limit<=1000 or not 1<=args.max_candidates<=10 or not 15<=args.interval<=3600 or not 1<=args.latency<=60 or args.cycles is not None and args.cycles<1:
         raise ValueError("invalid paper lab limits")
-    from main import top_markets,fetch,market_by_slug
+    from main import top_markets,fetch,market_by_slug,direct_market_by_slug
     api=PublicData(fetch)
     with ExitStack() as stack:
         ledgers=open_ledgers(stack,args.directory,args.bankroll)
         cycle=0
         while args.cycles is None or cycle<args.cycles:
             tick=time.monotonic(); start=time.time(); cycle+=1
-            try: r=run_cycle(ledgers,api,top_markets(args.limit),market_by_slug,args.max_candidates,args.latency)
+            try: r=run_cycle(ledgers,api,top_markets(args.limit),market_by_slug,args.max_candidates,args.latency,alternate=direct_market_by_slug)
             except Exception as e:
                 r={"mode":"PAPER_ONLY","error":str(e)}
                 for n,l in ledgers.items(): l.record_scan(start,time.time(),PROFILES[n][0],"error",r,{})

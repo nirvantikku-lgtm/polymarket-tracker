@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from decimal import Decimal, ROUND_DOWN
+from execution.metadata import execution_market
 from execution.quotes import execution_quote
 from paper import Ledger, DEFAULT_DB
 from research import PublicData, audit_market, epoch, wallet_exposure, validate_book, book_features
@@ -16,11 +17,11 @@ PICK_DISCLAIMER = ("NOT financial advice. This is a transparent heuristic experi
                    "You may lose your entire stake. Prices already reflect public information; "
                    "check legality/age rules, live ask price, fees and slippage before any trade. No auto-trading.")
 
-def fetch(url, headers=None, data=None, method=None):
+def fetch(url, headers=None, data=None, method=None, *, timeout=25):
     h = {"User-Agent": "polymarket-tracker/0.4"}
     if headers: h.update(headers)
     req = urllib.request.Request(url, headers=h, data=data, method=method)
-    with urllib.request.urlopen(req, timeout=25) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 def top_markets(limit=10):
@@ -226,6 +227,10 @@ def _f(v, default=0.0):
 def top_events(limit=50):
     q = urllib.parse.urlencode({"active":"true","closed":"false","order":"volume24hr","ascending":"false","limit":limit})
     return fetch(f"{GAMMA}/events?{q}")
+
+def direct_market_by_slug(slug):
+    return fetch(f"{GAMMA}/markets/slug/{urllib.parse.quote(slug, safe='')}", timeout=3)
+
 
 def market_by_slug(slug):
     q = urllib.parse.urlencode({"slug": slug})
@@ -541,7 +546,7 @@ def execute_paper_cycle(ledger,api,args):
             try:
                 delay=float(market.get("secondsDelay") or 0)
                 if not math.isfinite(delay) or not 0<=delay<=60: raise ValueError("unsupported market delay")
-                pending.append((len(results)-1,pick,rec,max(delay,args.latency_seconds)))
+                pending.append((len(results)-1,market,rec,max(delay,args.latency_seconds)))
             except Exception as exc:
                 rec=ledger.reject(rec["id"],str(exc)); results[-1].update(status=rec["status"],reason=rec["reason"])
     if not picks:
@@ -549,17 +554,18 @@ def execute_paper_cycle(ledger,api,args):
         rec,created=ledger.record(None,now,strategy=PAPER_MULTI_STRATEGY,slot_seconds=60)
         results.append({"id":rec["id"],"created":created,"status":rec["status"],"reason":"no distinct event cleared every gate","question":None})
     def quote(item):
-        idx,pick,rec,latency=item
+        idx,original,rec,latency=item
         time.sleep(max(0,now+latency-time.time()))
-        market=market_by_slug(pick["slug"])
-        if not market: raise ValueError("market missing at fill time")
+        metadata=results[idx]["metadata_attempts"]=[]
+        market=execution_market(original,market_by_slug,direct_market_by_slug,
+                                ledger.limits.max_data_age_seconds,metadata,time.time)
         trace=results[idx]["quote_attempts"]=[]
         book,received=execution_quote(api,rec,market,latency,trace,time.time,time.sleep)
         return market,book,received
     with ThreadPoolExecutor(max_workers=min(4,max(1,len(pending)))) as pool:
         futures=[pool.submit(quote,item) for item in pending]
         for item,future in zip(pending,futures):
-            idx,pick,rec,latency=item
+            idx,original,rec,latency=item
             try:
                 market,book,at=future.result()
                 rec=ledger.fill(rec["id"],market,book,at,latency,args.fee_bps)
@@ -687,8 +693,8 @@ def paper_command(args):
                         raise ValueError("unsupported market delay")
                     latency=max(delay,args.latency_seconds)
                     time.sleep(latency)
-                    refreshed=market_by_slug(pick["slug"])
-                    if not refreshed: raise ValueError("market missing at fill time")
+                    refreshed=execution_market(market,market_by_slug,direct_market_by_slug,
+                                               ledger.limits.max_data_age_seconds,[],time.time)
                     book,received=execution_quote(api,rec,refreshed,latency,[],time.time,time.sleep)
                     rec=ledger.fill(rec["id"],refreshed,book,received,latency,args.fee_bps)
                 except Exception as exc:

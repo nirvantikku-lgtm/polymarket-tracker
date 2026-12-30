@@ -45,7 +45,7 @@ class LabTests(unittest.TestCase):
             self.assertEqual(f["status"],"rejected")
             self.assertIn("EV below",f["reason"])
     def test_cycle_isolated_portfolios_and_dedup(self):
-        m=high_min_market()
+        m=high_min_market(acceptingOrders=True,enableOrderBook=True)
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             ledgers=open_ledgers(stack,tmp,500)
             self.assertEqual(trade_budget(ledgers["moderate"]),D(6))
