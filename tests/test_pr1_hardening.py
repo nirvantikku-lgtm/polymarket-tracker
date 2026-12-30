@@ -17,8 +17,10 @@ from execution.settlements import resolve, resolve_batch
 from nba16 import SCHEMA as NBA_SCHEMA, scan as nba_scan
 from nba_observe import SCHEMA as HISTORY_SCHEMA
 from paper import Ledger
+from replay import replay_run
 from research import audit_market
 from risk_guard import RiskLimits
+from stream import evaluate_stream, init_stream_db
 from strategy_audit import _logloss
 from study import start_study
 from test_replay_odds import quote
@@ -301,6 +303,122 @@ class ExecutionAndRiskTests(unittest.TestCase):
         self.assertEqual(res["simulated"], 0)
         self.assertEqual(res["rejected_RemoteDisconnected"], 1)
 
+    def _nba_fixture(self, updated_at=T):
+        db = sqlite3.connect(":memory:")
+        hist = sqlite3.connect(":memory:")
+        db.row_factory = hist.row_factory = sqlite3.Row
+        db.executescript(NBA_SCHEMA)
+        hist.executescript(HISTORY_SCHEMA)
+        self.addCleanup(db.close)
+        self.addCleanup(hist.close)
+        m = dict(
+            slug="raptors-pelicans",
+            conditionId="c",
+            outcomes=["Raptors", "Pelicans"],
+            clobTokenIds=["a", "b"],
+            active=True,
+            closed=False,
+            description="rules v1",
+            resolutionSource="league",
+            eventId="e",
+            updatedAt=updated_at,
+            gameStartTime=T + 900,
+            outcomePrices=[0.4, 0.6],
+            feesEnabled=False,
+            orderMinSize=5,
+        )
+        g = dict(
+            id="g",
+            sport_key="basketball_nba",
+            home_team="Toronto Raptors",
+            away_team="New Orleans Pelicans",
+            commence_time=T + 900,
+            bookmakers=[
+                dict(
+                    key=k,
+                    last_update=T,
+                    markets=[
+                        dict(
+                            key="h2h",
+                            outcomes=[
+                                dict(name="Toronto Raptors", price=1.8),
+                                dict(name="New Orleans Pelicans", price=2.1),
+                            ],
+                        )
+                    ],
+                )
+                for k in "ABC"
+            ],
+        )
+        b = dict(
+            market="c",
+            asset_id="a",
+            timestamp=T,
+            bids=[dict(price=".49", size=50)],
+            asks=[dict(price=".51", size=50)],
+            min_order_size=5,
+        )
+        return db, hist, m, g, b
+
+    def test_nba16_refreshes_stale_metadata_before_enrollment(self):
+        # 1. Stale pre-enrollment metadata refreshed cleanly -> enrolls and simulates.
+        db, hist, m, g, b = self._nba_fixture(updated_at=T - 250)
+        api = Mock()
+        api.book.side_effect = [b, dict(b, timestamp=T + 5)]
+        fresh = dict(m, updatedAt=T)
+        res = nba_scan(
+            db, hist, [m], [g], api, iter([T, T, T, T + 5]).__next__, lambda _: None,
+            refresh=lambda slug: fresh,
+        )
+        self.assertEqual((res["enrolled"], res["simulated"]), (1, 1))
+
+        # 2. Stale metadata whose refreshed copy changed rules -> rejected before enrollment.
+        db2, hist2, m2, g2, b2 = self._nba_fixture(updated_at=T - 250)
+        api2 = Mock()
+        api2.book.side_effect = [b2]
+        res2 = nba_scan(
+            db2, hist2, [m2], [g2], api2, iter([T, T]).__next__, lambda _: None,
+            refresh=lambda slug: dict(m2, updatedAt=T, description="rules v2 CHANGED"),
+        )
+        self.assertEqual((res2["enrolled"], res2["market_changed"]), (0, 1))
+
+        # 3. Stale metadata whose refreshed copy is STILL >180s old -> preserves 180s gate.
+        db3, hist3, m3, g3, b3 = self._nba_fixture(updated_at=T - 250)
+        api3 = Mock()
+        api3.book.side_effect = [b3]
+        res3 = nba_scan(
+            db3, hist3, [m3], [g3], api3, iter([T, T]).__next__, lambda _: None,
+            refresh=lambda slug: dict(m3, updatedAt=T - 181),
+        )
+        self.assertEqual((res3["enrolled"], res3["timing_or_metadata"]), (0, 1))
+
+    def test_read_only_stream_report_and_replay_missing_tables(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "no_stream.sqlite3"
+            with Ledger(path) as rw:
+                rw.init_account(100)
+            with Ledger(path, read_only=True) as ro:
+                sr = evaluate_stream(ro)
+                rr = replay_run(ro)
+                self.assertEqual(sr["status"], "no_stream_runs")
+                self.assertEqual(sr["reason"], "stream tables missing")
+                self.assertEqual(rr["status"], "no_stream_data")
+                self.assertEqual(rr["reason"], "stream tables missing")
+                self.assertEqual((rr["source_samples"], rr["cohorts"]), (0, []))
+                tables = {
+                    r[0]
+                    for r in ro.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                self.assertNotIn("stream_runs", tables)
+                self.assertNotIn("stream_samples", tables)
+            # With empty stream tables present, replay_run still returns explicit no-data.
+            with Ledger(path) as rw:
+                init_stream_db(rw)
+            with Ledger(path, read_only=True) as ro:
+                rr2 = replay_run(ro)
+                self.assertEqual(rr2["status"], "no_stream_data")
+                self.assertEqual(rr2["cohorts"], [])
+
 
 class SettlementRetryTests(unittest.TestCase):
     def test_unvisited_rows_not_penalized_and_transient_not_exponential(self):
@@ -476,3 +594,50 @@ class ReportingAndComparisonTests(unittest.TestCase):
         self.assertEqual(
             res_skew["strategies"]["paired_arb"]["outcomes"], {"pair_skew_rejected": 1}
         )
+
+    def test_compare_paired_sizing_symmetric_and_entry_exit_skew(self):
+        # Asymmetric quotes: 0.70 + 0.25 = 0.95 < 1.00.
+        # Minimum notional $5 on the cheaper leg (0.25) requires 20.00 shares regardless
+        # of whether the 0.70 leg or the 0.25 leg is listed first.
+        def build(first_ask, second_ask, entry_skew=0, exit_skew=0):
+            ts = [0, 15, 20, 35]
+            rows = []
+            for i, t in enumerate(ts):
+                rows.append(
+                    dict(
+                        quote(t, i, asset="a", bid=first_ask - 0.01, ask=first_ask),
+                        condition_id="c",
+                    )
+                )
+                src = T + t
+                if t == 20:
+                    src += entry_skew
+                elif t == 35:
+                    src += exit_skew
+                rows.append(
+                    dict(
+                        quote(t, i, asset="b", bid=second_ask - 0.01, ask=second_ask),
+                        condition_id="c",
+                        source_at=src,
+                    )
+                )
+            return rows
+
+        fwd = compare(build(0.70, 0.25), {"a": "b"}, [], fee_bps=0)["strategies"]["paired_arb"]
+        rev = compare(build(0.25, 0.70), {"a": "b"}, [], fee_bps=0)["strategies"]["paired_arb"]
+        self.assertEqual(fwd["closed"], 1)
+        self.assertEqual(rev["closed"], 1)
+        # Both orderings must trade 20 shares on each leg (total cost = 20 * 0.95 = $19.00).
+        self.assertAlmostEqual(fwd["pnl"], rev["pnl"], places=6)
+        self.assertAlmostEqual(fwd["roi"], rev["roi"], places=6)
+        # Entry skew > 2s rejected even when signal timestamps match.
+        entry_bad = compare(build(0.46, 0.47, entry_skew=3), {"a": "b"}, [], fee_bps=0)[
+            "strategies"
+        ]["paired_arb"]
+        self.assertEqual(entry_bad["outcomes"], {"pair_entry_skew_rejected": 1})
+        # Exit skew > 2s rejected and preserves unpriced entry cost.
+        exit_bad = compare(build(0.46, 0.47, exit_skew=3), {"a": "b"}, [], fee_bps=0)[
+            "strategies"
+        ]["paired_arb"]
+        self.assertEqual(exit_bad["outcomes"], {"pair_exit_skew_rejected": 1})
+        self.assertGreater(exit_bad["unpriced_cost"], 0)

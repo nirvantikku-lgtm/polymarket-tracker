@@ -22,7 +22,9 @@ class ReplayResult(TypedDict, total=False):
     shares: float
     pnl: float
     entered: float
+    entry_source_at: float
     exited: float
+    exit_source_at: float
     event_id: str
     settled: bool
 
@@ -77,6 +79,7 @@ def leg(rows, a, fee, latency, horizon, shares=5, min_shares=5, min_notional=5) 
         "cost": float(buy["cash"]),
         "shares": float(buy["shares"]),
         "entered": entry["sampled_at"],
+        "entry_source_at": entry["source_at"],
     }
     exit_row = later_quote(rows, entry, entry["sampled_at"] + horizon, 15)
     if exit_row is None:
@@ -90,6 +93,7 @@ def leg(rows, a, fee, latency, horizon, shares=5, min_shares=5, min_notional=5) 
         "status": "closed",
         "pnl": float(D(sell["cash"]) - D(buy["cash"])),
         "exited": exit_row["sampled_at"],
+        "exit_source_at": exit_row["source_at"],
     }
 
 
@@ -150,24 +154,42 @@ def compare(
                 result = trade
             else:
                 assert other is not None
-                pair_qty = qty_a
+                # Size paired legs symmetrically so BOTH legs satisfy minimum-order
+                # requirements regardless of outcome ordering.
+                qty_b, _, _ = _target_shares(other["ask"], shares, min_s, min_n)
+                pair_qty = max(qty_a, qty_b)
+                first_leg = (
+                    trade
+                    if pair_qty == qty_a
+                    else leg(quotes, a, fee, latency, horizon, pair_qty, min_s, min_n)
+                )
                 second = leg(
                     books[other["asset_id"]], other, fee, latency, horizon, pair_qty, min_s, min_n
                 )
-                if not trade.get("entered") or trade.get("entered") != second.get("entered"):
+                if not first_leg.get("entered") or first_leg.get("entered") != second.get("entered"):
                     result = {"status": "pair_entry_unmatched"}
+                elif (
+                    abs(first_leg["entry_source_at"] - second["entry_source_at"])
+                    > MAX_PAIR_SKEW_SECONDS
+                ):
+                    result = {"status": "pair_entry_skew_rejected"}
                 else:
-                    cost = trade["cost"] + second["cost"]
+                    cost = first_leg["cost"] + second["cost"]
                     if cost >= float(pair_qty):
                         result = {"status": "no_net_edge"}
-                    elif not trade.get("exited") or trade.get("exited") != second.get("exited"):
+                    elif not first_leg.get("exited") or first_leg.get("exited") != second.get("exited"):
                         result = dict(status="pair_exit_unmatched", cost=cost)
+                    elif (
+                        abs(first_leg["exit_source_at"] - second["exit_source_at"])
+                        > MAX_PAIR_SKEW_SECONDS
+                    ):
+                        result = dict(status="pair_exit_skew_rejected", cost=cost)
                     else:
                         result = dict(
                             status="closed",
                             cost=cost,
                             shares=float(pair_qty),
-                            pnl=trade["pnl"] + second["pnl"],
+                            pnl=first_leg["pnl"] + second["pnl"],
                         )
             results[name].append(
                 {**result, "event_id": event, "settled": result["status"] == "closed"}

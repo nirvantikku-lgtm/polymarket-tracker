@@ -199,6 +199,12 @@ class BookCache:
         return rows
 
 
+def _has_stream_tables(ledger):
+    found={r[0] for r in ledger.db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stream_runs','stream_samples')")}
+    return {"stream_runs","stream_samples"}.issubset(found)
+
+
 def init_stream_db(ledger):
     ledger.db.executescript(STREAM_SCHEMA)
 
@@ -303,7 +309,8 @@ def evaluate_stream(ledger,run_id=None):
     """Prospective price prediction, not event probability or executable P&L.
     Earliest eligible pair per event for each horizon; no fills or forward fill.
     """
-    init_stream_db(ledger)
+    if not _has_stream_tables(ledger):
+        return {"status":"no_stream_runs","reason":"stream tables missing","mode":"SHADOW_ONLY"}
     if run_id is None:
         r=ledger.db.execute("SELECT max(id) FROM stream_runs").fetchone()
         run_id=r[0]

@@ -3,7 +3,7 @@ import json
 from collections import defaultdict, Counter
 from decimal import Decimal as D
 from research import simulate_buy, liquidation, decimal
-from stream import init_stream_db
+from stream import _has_stream_tables
 
 
 def later_quote(rows,anchor,target,tolerance):
@@ -69,8 +69,13 @@ def replay_rows(rows, strategy, latency=5, horizon=15, fee_bps=100, budget=2, mi
 
 
 def replay_run(ledger,run_id=None,latency=5,horizon=15,budget=2,fee_bps=None):
-    init_stream_db(ledger)
+    if not _has_stream_tables(ledger):
+        return {"run_id":run_id,"status":"no_stream_data","reason":"stream tables missing",
+                "mode":"RESEARCH_REPLAY_ONLY","source_samples":0,"cohorts":[]}
     if run_id is None: run_id=ledger.db.execute("SELECT max(id) FROM stream_runs WHERE status='captured'").fetchone()[0]
+    if run_id is None:
+        return {"run_id":None,"status":"no_stream_data","reason":"no completed captured stream run",
+                "mode":"RESEARCH_REPLAY_ONLY","source_samples":0,"cohorts":[]}
     run=ledger.db.execute("SELECT * FROM stream_runs WHERE id=?",(run_id,)).fetchone()
     if not run or run["status"]!="captured": raise ValueError("replay requires a completed captured stream run")
     rows=[dict(r) for r in ledger.db.execute("SELECT * FROM stream_samples WHERE run_id=? ORDER BY sampled_at,id",(run_id,))]
