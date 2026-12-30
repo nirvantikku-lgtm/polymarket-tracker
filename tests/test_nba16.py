@@ -40,6 +40,22 @@ class Bridge(unittest.TestCase):
 
     def test_latency(self):
         self.assertEqual(self.run_one(4)["simulated"],0)
+        self.assertEqual(tuple(self.db.execute("SELECT latency,reason FROM trial_log").fetchone()),(5,"latency"))
+
+    def test_execution_starts_before_next_market(self):
+        import threading
+        started=threading.Event()
+        def markets():
+            yield self.m
+            self.assertTrue(started.wait(timeout=2))
+        def quote(asset):
+            if started.is_set():
+                return dict(self.book,timestamp=T+5)
+            return self.book
+        self.api.book.side_effect=quote
+        result=scan(self.db,self.history,markets(),[self.g],self.api,
+                    iter([T,T,T,T+5]).__next__,lambda _:started.set())
+        self.assertEqual(result["simulated"],1)
 
     def test_immutable(self):
         self.run_one()

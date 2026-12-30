@@ -9,163 +9,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from research import decimal
-
-STRATEGY_NAMES = {
-    "v0.9-lab-momentum-015": "Moderate",
-    "v0.9-lab-momentum-005": "Experimental",
-    "v0.9-lab-no-edge-control": "Control",
-}
 MIN_SETTLED_WARNING = 30
-
-
-def _ro(path):
-    path = Path(path).expanduser().resolve()
-    if not path.is_file():
-        raise FileNotFoundError(str(path))
-    db = sqlite3.connect("file:" + path.as_posix() + "?mode=ro", uri=True, timeout=1)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA query_only=ON")
-    return db
-
-
-def _table(db, table):
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
-
-
-def _load_portfolio(path, name):
-    try:
-        db = _ro(path)
-    except FileNotFoundError:
-        return {"name": name, "status": "missing_database", "trades": [], "warnings": ["database missing"]}
-    except sqlite3.Error:
-        return {"name": name, "status": "unavailable", "trades": [], "warnings": ["database unavailable"]}
-    try:
-        if not _table(db, "signals"):
-            return {"name": name, "status": "schema_unavailable", "trades": [], "warnings": ["signals table missing"]}
-        account = db.execute("SELECT initial_cash FROM account WHERE id=1").fetchone() if _table(db, "account") else None
-        initial = float(account[0]) if account else None
-        rows = db.execute("""SELECT id,status,decision,reason,event_id,condition_id,asset_id,outcome,
-                            probability,baseline,fill,payout,settled_at,model_version,payload,observed_at
-                            FROM signals ORDER BY observed_at,id""").fetchall()
-        trades = []
-        for raw in rows:
-            r = dict(raw)
-            payload = json.loads(r["payload"] or "{}")
-            pick = payload.get("pick") or {}
-            audit = payload.get("audit") or {}
-            fill = json.loads(r["fill"]) if r["fill"] else None
-            if fill is None:
-                continue
-            settled = r["status"] == "settled" and r["payout"] is not None
-            cost = float(fill.get("total_cost", 0))
-            shares = float(fill.get("shares", 0))
-            payout = float(r["payout"]) if settled else None
-            pnl = shares * payout - cost if settled else None
-            features = fill.get("book_features") or pick.get("book_features") or {}
-            ev_obj = pick.get("ev") or {}
-            trades.append({
-                "portfolio": name, "signal_id": r["id"], "model_version": r["model_version"],
-                "event_id": str(r["event_id"]) if r["event_id"] is not None else None,
-                "condition_id": str(r["condition_id"]) if r["condition_id"] else None,
-                "market": str(pick.get("slug") or audit.get("slug") or r["condition_id"] or r["event_id"] or "unknown"),
-                "question": pick.get("question"), "category": _category(pick),
-                "side": str(r["outcome"] or pick.get("side") or ""), "status": r["status"],
-                "settled": settled, "cost": cost, "shares": shares, "pnl": pnl,
-                "entry": float(fill.get("average_price") or pick.get("entry_price") or 0),
-                "spread": _float(features.get("spread")),
-                "momentum": _float(pick.get("change_1h")),
-                "predicted_ev": _float(fill.get("estimated_net_ev", ev_obj.get("ev_per_dollar"))),
-                "probability": _float(r["probability"]), "baseline": _float(r["baseline"]),
-                "payout": payout, "fees": _float(fill.get("fees")),
-                "slippage_points": _float(fill.get("slippage_vs_signal_points")),
-                "fill": fill, "payload": payload, "settled_at": r["settled_at"],
-            })
-        # Read only the unlocked state of registered studies. Never inspect shadow labels
-        # inside an active study's enrollment/evaluation window.
-        studies = []
-        if _table(db, "forecast_studies"):
-            for row in db.execute("SELECT strategy,created_at,enroll_until,evaluate_at,final_report FROM forecast_studies"):
-                if row["final_report"] is None:
-                    studies.append({"strategy": row["strategy"], "status": "metrics_locked", "metrics_locked": True})
-                else:
-                    studies.append({"strategy": row["strategy"], "status": "finalized report exists", "metrics_locked": False})
-        return {"name": name, "status": "available", "initial_balance": initial,
-                "trades": trades, "studies": studies, "warnings": []}
-    except (sqlite3.Error, ValueError, TypeError, KeyError, json.JSONDecodeError):
-        return {"name": name, "status": "unavailable", "trades": [], "warnings": ["database schema/data unavailable"]}
-    finally:
-        db.close()
-
-
-def _float(value):
-    try:
-        n = float(value)
-        return n if math.isfinite(n) else None
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def _category(pick):
-    text = ((pick.get("question") or "") + " " + (pick.get("slug") or "")).lower()
-    tests = {
-        "sports": ("nfl", "nba", "mlb", "nhl", " vs", "spread", "over", "under", "soccer", "tennis", "hawks", "knicks"),
-        "crypto": ("bitcoin", "btc", "ethereum", "crypto", "solana", "token"),
-        "politics": ("trump", "election", "senate", "president", "veto", "congress"),
-        "tech_ai": ("nvidia", "ornn", "h200", "h100", "openai", "jensen huang", "ai model"),
-        "culture": ("elon musk", "tweets", "movie", "celebrity"),
-    }
-    for category, needles in tests.items():
-        if any(needle in text for needle in needles):
-            return category
-    return "other"
-
-
-def _score(trades):
-    settled = [t for t in trades if t["settled"]]
-    pnl = sum(t["pnl"] for t in settled)
-    cost = sum(t["cost"] for t in settled)
-    wins = sum(t["pnl"] > 0 for t in settled)
-    losses = sum(t["pnl"] < 0 for t in settled)
-    probs = [t for t in settled if t["probability"] is not None and t["baseline"] is not None and t["payout"] in (0, 1)]
-    brier = sum((t["probability"] - t["payout"]) ** 2 for t in probs) / len(probs) if probs else None
-    baseline_brier = sum((t["baseline"] - t["payout"]) ** 2 for t in probs) / len(probs) if probs else None
-    log_loss = sum(_logloss(t["probability"], t["payout"]) for t in probs) / len(probs) if probs else None
-    baseline_log_loss = sum(_logloss(t["baseline"], t["payout"]) for t in probs) / len(probs) if probs else None
-    fees = sum(t["fees"] for t in trades)
-    settled_fees = sum(t["fees"] for t in settled)
-    return {"fills": len(trades), "settled": len(settled), "open": len(trades) - len(settled),
-            "wins": wins, "losses": losses, "realized_pnl": round(pnl, 6),
-            "settled_cost": round(cost, 6), "realized_roi": pnl / cost if cost else None,
-            "fees_all_fills": round(fees, 6), "fees_settled": round(settled_fees, 6),
-            "mean_slippage_points": _mean([t["slippage_points"] for t in trades if t["slippage_points"] is not None]),
-            "model_brier": brier, "market_brier": baseline_brier,
-            "brier_difference_model_minus_market": brier - baseline_brier if brier is not None and baseline_brier is not None else None,
-            "model_log_loss": log_loss, "market_log_loss": baseline_log_loss,
-            "calibration_n": len(probs),
-            "warnings": [f"only {len(set(t['event_id'] for t in settled if t['event_id']))} settled events; below {MIN_SETTLED_WARNING}-event research minimum"] if len(set(t['event_id'] for t in settled if t['event_id'])) < MIN_SETTLED_WARNING else []}
-
-
-def _logloss(p, y):
-    p = min(1 - 1e-9, max(1e-9, p))
-    return -(y * math.log(p) + (1 - y) * math.log(1 - p))
-
-
-def _mean(values):
-    return sum(values) / len(values) if values else None
-
-
-def _group_breakdown(trades, key_fn):
-    groups = defaultdict(list)
-    for trade in trades:
-        groups[key_fn(trade)].append(trade)
-    result = {}
-    for key, rows in sorted(groups.items(), key=lambda kv: str(kv[0])):
-        settled = [r for r in rows if r["settled"]]
-        s = _score(rows)
-        s["settled_wins"] = sum(r["pnl"] > 0 for r in settled)
-        result[str(key)] = s
-    return result
 
 
 def _bootstrap_event_roi(trades, *, draws=2000, seed=13013):
@@ -191,27 +35,6 @@ def _bootstrap_event_roi(trades, *, draws=2000, seed=13013):
     lo = estimates[max(0, int(0.025 * len(estimates)))]
     hi = estimates[min(len(estimates)-1, int(0.975 * len(estimates)))]
     return {"events": len(events), "ci95": [lo, hi], "draws": len(estimates)}
-
-
-def _matched_comparison(portfolios):
-    names = [n for n in ("Moderate", "Experimental", "Control") if n in portfolios]
-    out = {}
-    indexes = {name: {t["market"]: t for t in portfolios[name]["trades"]} for name in names}
-    for name in names:
-        out[name] = {}
-        for other in names:
-            if name == other:
-                continue
-            shared = set(indexes[name]) & set(indexes[other])
-            same = [m for m in shared if indexes[name][m]["side"].lower() == indexes[other][m]["side"].lower()]
-            outcomes = [m for m in same if indexes[name][m]["settled"] and indexes[other][m]["settled"]]
-            diffs = [indexes[name][m]["pnl"] - indexes[other][m]["pnl"] for m in outcomes]
-            out[name][other] = {"shared_markets": len(shared), "same_side_markets": len(same),
-                                "same_side_settled_pairs": len(outcomes),
-                                "paired_pnl_difference_sum": round(sum(diffs), 6),
-                                "same_side_examples": sorted(same)[:12],
-                                "warning": "insufficient matched settlements" if len(outcomes) < MIN_SETTLED_WARNING else None}
-    return out
 
 
 def _closing_line_proxy(db, trades):
@@ -273,7 +96,7 @@ def _load_db(name, path):
 def _ro(path):
     path=Path(path).expanduser().resolve()
     if not path.is_file(): raise FileNotFoundError(path)
-    db=sqlite3.connect("file:"+path.as_posix()+"?mode=ro",uri=True,timeout=1)
+    db=sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=1)
     db.row_factory=sqlite3.Row; db.execute("PRAGMA query_only=ON")
     return db
 

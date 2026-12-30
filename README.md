@@ -6,6 +6,68 @@ No account, no trading, **no auto-trading**. Standard library only, Python 3.10+
 > Signals are simple heuristics, **not financial advice**. No guaranteed profits.
 > Prediction markets can lose you all your money; prices already reflect public info.
 
+## Research platform v0.17
+
+This branch includes the v0.16 sports work and preserves the existing command entry points. It uses separate paper accounts, never submits orders and does not require a wallet. The core CLI uses Python 3.10+ and the standard library. Stream capture also needs the optional WebSocket dependency.
+
+### Inspect a research directory
+
+Use the directory containing `paper.sqlite3` and the optional `lab/lab-{moderate,experimental,control}.sqlite3` databases. Missing sources are shown explicitly. These commands never initialize accounts.
+
+```sh
+python3 dashboard.py --root .                   # http://127.0.0.1:8765
+python3 dashboard.py --root . --performance     # filtered metrics API defaults as JSON
+python3 -m analytics.monitor --root . --out reports --interval 900
+```
+
+The monitor writes an atomic latest snapshot and one file per UTC day, replacing that day's earlier snapshot. It emits changed alerts to stderr. Omit the interval for a single run. Docker users can run `docker compose --profile reports up -d --build reports` against the shared volume. No external messages are sent.
+
+The dashboard reads candidate decisions only. It excludes legacy imports, no-trade scans and locked shadow studies. Filter by model, estimated category, days since decision, minimum liquidity and baseline price. A positive liquidity threshold excludes unknown liquidity. Historical category labels use keywords. The unfiltered status API remains at `/api/status`. Example query for the performance API is `/api/performance?days=30&low=0.2&high=0.8&liquidity=10000&category=sports`.
+
+- Fill rate includes rejected and pending candidates in its denominator. Open cost, fees on all fills and realized net returns are shown separately. Drawdown groups simultaneous settlements. The closing proxy uses a recorded pre-event midpoint minus entry, in percentage points. Missing observations stay missing.
+- ROI intervals resample settled events as clusters. Calibration and Brier scores use the first filled forecast per event with a binary settlement. At least 30 non-tied events are required for the two-sided paired sign test on squared errors. Holm correction covers testable models in the current view. It cannot correct repeated exploration of filters.
+- Walk-forward folds begin after 50 events and test the next 30. The training set includes only results known before the fold. The fit chooses a weight from 0, .25, .5, .75 and 1 on the model relative to baseline by training Brier score. Incomplete folds are omitted. Treat results as exploratory, particularly for correlated markets.
+
+### Compare nine rules on recorded quotes
+
+```sh
+python3 -m pip install -r requirements-stream.txt
+python3 main.py paper stream --paired --stream-assets 12 --stream-seconds 300 --sample-seconds 5
+python3 -m analytics.compare --db paper.sqlite3 --fee-bps 100 --latency 5 --horizon 15
+```
+
+Use `--run ID` for an older completed capture. The optional paired mode records both outcomes of up to 50 audited binary events. Existing single-side runs remain usable. The first fresh quote 15–20 seconds after the initial sample anchors each event. The replay uses five shares per leg, a one-point entry cap above the observed ask, a flat fee stress on both sides and full displayed depth. It requires later quotes with continuous sequence history. These are short-horizon markouts, not verified fills or settlement returns. Paired arbitrage requires synchronized entries below combined payout after fees and synchronized exits. It does not model legging risk or guaranteed redemption.
+
+The rules are always entering the first outcome, seeded random participation, momentum, reversal, imbalance, whale accumulation, ranked wallet buying, sports consensus and paired arbitrage. Single-leg rules share identical fills on matched entries. Compare selection using incremental P&L per evaluable event versus always entering. Abstentions contribute zero strategy P&L. Missing evidence, failed execution and missing exits do not enter the paired estimate. Check their counts and unpriced cost before interpreting any result.
+
+Optional `--evidence observations.jsonl` accepts one JSON object per line. Supply only contemporaneously recorded signals for the first outcome. A row may contain any subset of the three signal values.
+
+```json
+{"asset_id":"A","condition_id":"C","source_at":1800000000,"received_at":1800000002,"whale_usd":5100,"ranked_wallet_usd":25,"sports_probability":0.64}
+```
+
+Use Unix seconds for source and first receipt. Only observations received by decision time and sourced within 120 seconds qualify. Values mean net accumulated dollars, net buying by wallets ranked at observation time, and de-vigged consensus probability. Thresholds are $5,000, positive buying and two points above ask respectively. The importer cannot verify provenance. Do not substitute later wallet rankings, trade timestamps for receipt times or post-event estimates.
+
+### Paper controls and upgrades
+
+Back up each existing database with `python3 main.py paper backup --db paper.sqlite3 --out backup.sqlite3` before deploying. Opening a paper ledger adds versioned audit and retry tables without rewriting historical trades. The account guard runs inside the transaction for every otherwise eligible paper or lab fill. It uses realized equity, UTC daily results, consecutive losing settlement batches and open cost. Existing cash and position caps also apply. The default risk guard rejects metadata older than 60 seconds. Inspect `fill_checks` for state, applied thresholds and decisions. Stateless replays and standalone shadow trials never debit an account.
+
+Copy `tracker.settings.example.json` to `tracker.settings.json` and set `TRACKER_SETTINGS` to its absolute path to customize the guard, freshness threshold and bootstrap draws. With the example settings, creating `STOP_PAPER` in the runner's working directory blocks new account fills. Restart after changing JSON. Mount settings and switch files explicitly for containers. Forecast failures rotate through bounded retries with exponential backoff. NBA simulations schedule quote checks concurrently and record latency and failure reasons in `trial_log`.
+
+### Development checks
+
+```sh
+python3 -m pip install ruff mypy
+ruff check .
+mypy
+python3 -m unittest discover -s tests
+docker compose --profile '*' config --quiet
+docker build -t tracker:ci .
+docker run --rm tracker:ci python dashboard.py --performance
+```
+
+The new packages separate configuration and migrations, data loading, strategy rules, account execution checks and analytics. Ruff checks syntax and undefined names repository-wide. Mypy checks the new packages. Older root modules retain their import paths.
+
 ## Commands
 
 ```bash

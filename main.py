@@ -645,7 +645,8 @@ def paper_command(args):
         if args.action=="stream":
             from stream import capture, choose_assets
             if not 1<=args.stream_assets<=100: raise ValueError("--stream-assets must be 1 to 100")
-            assets=choose_assets(top_markets(args.limit),args.stream_assets,time.time())
+            if args.paired and args.stream_assets>50: raise ValueError("paired capture supports up to 50 events")
+            assets=choose_assets(top_markets(args.limit),args.stream_assets,time.time(),paired=args.paired)
             result=capture(ledger,assets,args.stream_seconds,args.sample_seconds)
             print(json.dumps(result,indent=2))
             return
@@ -833,6 +834,7 @@ def main(argv=None):
     pp.add_argument("--cycles",type=int,help="paper run finite cycles; default continuous until stopped")
     pp.add_argument("--max-candidates",type=int,default=3,help="paper run maximum distinct candidate events per cycle")
     pp.add_argument("--stream-seconds",type=int,default=120,help="bounded public WebSocket capture duration")
+    pp.add_argument("--paired",action="store_true",help="capture both outcomes for matched replay")
     pp.add_argument("--stream-assets",type=int,default=12,help="max distinct events in fixed stream sample")
     pp.add_argument("--sample-seconds",type=int,default=5,help="stream research sampling interval")
     pp.add_argument("--stream-run",type=int,help="stream report run ID; defaults to latest")

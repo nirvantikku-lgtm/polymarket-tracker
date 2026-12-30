@@ -44,7 +44,7 @@ def make_pick(m,a,name,idx,book,now,budget):
     return {"slug":m["slug"],"question":m.get("question"),"side_index":idx,"side":a["outcomes"][idx],
             "entry_price":float(mid),"stake":str(budget),"quote_received_at":now,
             "signal_book":book,"book_features":f,"change_1h":m.get("oneHourPriceChange"),
-            "lab_profile":name,"ev":{"decision":"TRADE_CANDIDATE","model_prob_conservative":float(p),
+            "liquidity":m.get("liquidityNum") or m.get("liquidity"),"lab_profile":name,"ev":{"decision":"TRADE_CANDIDATE","model_prob_conservative":float(p),
             "ev_per_dollar":float(ev),"threshold":float(floor) if floor is not None else None,
             "model":"midpoint control; no edge hypothesis" if floor is None else "uncalibrated momentum uplift"}}
 

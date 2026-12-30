@@ -1,0 +1,15 @@
+{
+  "risk": {
+    "max_daily_loss_abs": "100",
+    "max_drawdown_abs": "250",
+    "max_open_positions": 10,
+    "max_market_exposure": "100",
+    "max_portfolio_exposure": "500",
+    "max_consecutive_losses": 5,
+    "cooldown_seconds": 3600,
+    "max_data_age_seconds": 60
+  },
+  "kill_switch_file": "STOP_PAPER",
+  "stale_seconds": 900,
+  "draws": 1000
+}

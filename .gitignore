@@ -17,3 +17,9 @@ paper_report.csv
 # Parallel paper research portfolios and transient logs
 lab-data/
 paper-v*-*.log
+
+reports/
+tracker.settings.json
+*.backup-*
+.mypy_cache/
+.ruff_cache/

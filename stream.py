@@ -211,8 +211,8 @@ def persist_samples(ledger,run_id,rows):
              (run_id,*(r[k] for k in cols))).rowcount for r in rows)
 
 
-def choose_assets(markets,limit,now):
-    """Fixed top-volume sample: one first outcome per audited underlying event."""
+def choose_assets(markets,limit,now,paired=False):
+    """Fixed top-volume sample of distinct audited events, optionally including both sides."""
     from research import audit_market
     assets={}; seen=set()
     for market in markets:
@@ -220,7 +220,11 @@ def choose_assets(markets,limit,now):
         if not a["pass"] or a["event_id"] in seen: continue
         seen.add(a["event_id"])
         assets[a["asset_ids"][0]]={"condition_id":a["condition_id"],"event_id":a["event_id"],"slug":a["slug"]}
-        if len(assets)>=limit: break
+        if paired:
+            primary,other=a["asset_ids"]
+            assets[primary]["paired_asset"]=other
+            assets[other]={"condition_id":a["condition_id"],"event_id":a["event_id"],"slug":a["slug"]}
+        if len(assets)>=(2 if paired else 1)*limit: break
     return assets
 
 
@@ -287,6 +291,7 @@ def capture(ledger,assets,duration=120,sample_seconds=5):
         errors.append("interrupted by operator")
     finally:
         summary={"run_id":run_id,"status":"captured" if count else "no_valid_samples",
+                 "pairs":{k:v["paired_asset"] for k,v in assets.items() if "paired_asset" in v},
                  "samples":count,"requested_assets":len(assets),"elapsed_seconds":round(time.time()-start,2),
                  "integrity":dict(cache.stats),"connection_errors":errors[-10:],"mode":"SHADOW_ONLY"}
         ledger.db.execute("UPDATE stream_runs SET ended_at=?,status=?,details=? WHERE id=?",

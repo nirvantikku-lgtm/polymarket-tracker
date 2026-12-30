@@ -1,0 +1,46 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Polymarket Research Dashboard</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f5f4;color:#152e31;margin:0;font:15px/1.55 system-ui}main{max-width:1380px;margin:auto;padding:4vw}header,form,.line{display:flex;gap:14px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:clamp(30px,4vw,54px);letter-spacing:-.05em;margin:0}h2{font-size:19px}small,label{font-size:12px;color:#476165}strong{color:#086957;font-size:12px;letter-spacing:.13em}form,article,details{background:white;border:1px solid #dce5e1;border-radius:12px;padding:18px;margin:18px 0}input,select,button{display:block;border:1px solid #bccdc9;border-radius:6px;padding:9px;background:white;font:inherit;max-width:100%}input{width:96px}button{background:#09574d;color:white;align-self:flex-end;cursor:pointer}#alerts{color:#95511e}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}th,td{padding:12px;border-bottom:1px solid #e3eae7}th{font-size:12px;color:#476165}th:first-child,td:first-child{text-align:left}svg{width:230px;max-width:100%}pre{overflow:auto}summary{cursor:pointer}.line{gap:30px}.line div{min-width:105px}.line b{font-size:20px;display:block}#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,450px),1fr));gap:16px}
+</style>
+<main><header><div><strong>POLYMARKET &nbsp; / &nbsp; PAPER RESEARCH</strong><h1>Strategy performance</h1></div><small id="stamp"></small></header>
+<form id="filters"><label>Strategy<select name="strategy"><option value="">All strategies</option></select></label>
+<label>Category<select name="category"><option value="">All categories</option><option>sports</option><option>politics</option><option>crypto</option><option>tech_ai</option><option>culture</option><option>other</option></select></label>
+<label>Days · 0 for all<input name="days" type="number" min="0" value="0"></label>
+<label>Min liquidity $<input name="liquidity" type="number" min="0" value="0"></label>
+<label>Min price<input name="low" type="number" min="0" max="1" step=".01" value="0"></label>
+<label>Max price<input name="high" type="number" min="0" max="1" step=".01" value="1"></label>
+<button>Apply filters</button></form>
+<p id="alerts" role="status"></p>
+<article><h2>Execution and settled returns</h2><div class="scroll"><table><thead><tr><th>Portfolio / model</th><th>Events</th><th>Fill rate</th><th>Rejected</th><th>Net P&L $</th><th>ROI</th><th>95% ROI interval</th><th>Drawdown $</th><th>Open cost $</th><th>Fees $</th><th>Slip (pt)</th><th>Close (pt)</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p id="empty">Waiting for data…</p><small>Drawdown uses realized results. Close measures the pre-event midpoint minus entry price. Intervals resample settled events. Small samples can be misleading.</small></article>
+<div id="cards"></div><details><summary>Data sources and research diagnostics</summary><pre id="health"></pre></details></main>
+<script>
+const by=id=>document.getElementById(id), form=by('filters');
+const fmt=(n,d=2)=>n==null?'—':n.toFixed(d), pct=n=>n==null?'—':fmt(n*100,1)+'%';
+function add(parent,tag,text){let node=document.createElement(tag);node.textContent=text;parent.append(node);return node}
+function render(r){
+ let select=form.elements.strategy;
+ if(!Array.from(select.options).some(o=>o.value===r.strategy))select.add(new Option(r.strategy,r.strategy));
+ let tr=add(by('rows'),'tr','');
+ for(let value of [r.strategy,r.events,pct(r.fill_rate),r.rejected,fmt(r.pnl),pct(r.roi),r.roi_ci?.map(pct).join(' to ')??'—',fmt(r.drawdown),fmt(r.exposure),fmt(r.fees),fmt(r.slippage),fmt(r.closing_points)])add(tr,'td',value);
+ let card=add(by('cards'),'article','');add(card,'h2',r.strategy);
+ let line=add(card,'div','');line.className='line';
+ for(let [label,value] of [['Brier',fmt(r.scores.brier,3)],['Baseline',fmt(r.scores.baseline_brier,3)],['Holm p',fmt(r.holm_p,3)],['Test folds',r.folds.length]])add(add(line,'div',label),'b',value);
+ add(card,'p',r.fills+' of '+r.attempts+' filled · '+r.missing_close+' missing closes · scan age '+fmt(r.age_seconds,0)+' s');
+ if(r.calibration.length){
+ add(card,'small','Calibration · predicted (x) vs observed (y)');let plot=add(card,'div','');
+ plot.innerHTML='<svg viewBox="0 0 120 120" role="img" aria-label="Calibration by probability decile"><path d="M10 10V110H110" stroke="#708989" fill="none"/><path d="M10 110L110 10" stroke="#8caaa0" stroke-dasharray="3 3"/>'+r.calibration.map(b=>'<circle cx="'+(10+100*b.forecast)+'" cy="'+(110-100*b.actual)+'" r="3" fill="#087863"><title>'+b.n+' events, forecast '+pct(b.forecast)+', observed '+pct(b.actual)+'</title></circle>').join('')+'</svg>';
+ }else add(card,'p','Awaiting binary settlements.');
+ let more=add(card,'details','');add(more,'summary','Samples and walk-forward results');add(more,'pre',JSON.stringify({counts:r.statuses,categories:r.category_results,calibration:r.calibration,folds:r.folds},null,2));
+}
+let request=0;
+async function refresh(){let id=++request;try{
+ let res=await fetch('/api/performance?'+new URLSearchParams(new FormData(form)));if(!res.ok)throw Error('Check filter ranges.');
+ let data=await res.json();if(id!==request)return;
+ by('stamp').textContent='Updated '+new Date(data.generated*1000).toLocaleString();by('alerts').textContent=data.alerts.join(' · ');
+ by('rows').replaceChildren();by('cards').replaceChildren();by('empty').textContent=data.strategies.length?'':'No matching paper candidates. Check the filters and data sources.';
+ data.strategies.forEach(render);by('health').textContent=JSON.stringify(await (await fetch('/api/status')).json(),null,2)
+ }catch(e){by('alerts').textContent='Refresh failed. '+e.message}}
+form.onsubmit=e=>{e.preventDefault();refresh()};refresh();setInterval(refresh,60000);
+</script></html>

@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import argparse
-import html
+from analytics.performance import report
+from core.config import settings
 import json
 import sqlite3
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, parse_qsl
 
 STALE_AFTER_SECONDS = 300
 
@@ -275,10 +276,11 @@ def aggregate_status(databases=None, *, now=None, stale_after=STALE_AFTER_SECOND
     return result
 
 
-HTML = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Polymarket Research Dashboard</title>
-<style>body{font:15px system-ui,sans-serif;background:#101827;color:#e5edf7;margin:0;padding:24px}h1{margin:0 0 8px}.muted{color:#9aabc0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-top:20px}.card{background:#192538;border:1px solid #2b3b52;border-radius:10px;padding:16px}.badge{display:inline-block;padding:3px 9px;border-radius:12px;background:#526174}.fresh{background:#136b50}.stale,.missing,.unavailable{background:#9a5622}.error{color:#ffb49f}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#d4e3f5}small{color:#9aabc0}</style></head>
-<body><h1>Polymarket Research Dashboard</h1><div class=muted>Local read-only view · research only · refreshes every 15 seconds</div><div id=updated class=muted></div><div id=cards class=grid></div>
-<script>async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();document.getElementById('updated').textContent='Generated '+d.generated_at;const c=document.getElementById('cards');c.innerHTML='';for(const [name,data] of Object.entries(d)){if(name==='generated_at'||name==='mode'||name==='live_trading')continue;const card=document.createElement('section');card.className='card';const state=data.status||((data.freshness||{}).status)||'summary';card.innerHTML='<h2>'+name.replaceAll('_',' ')+' <span class="badge '+state+'">'+state+'</span></h2><pre></pre>';card.querySelector('pre').textContent=JSON.stringify(data,null,2);c.appendChild(card)}}catch(e){document.getElementById('updated').textContent='Dashboard API unavailable';}}refresh();setInterval(refresh,15000);</script></body></html>"""
+HTML = (Path(__file__).parent/"analytics"/"dashboard.html").read_text(encoding="utf-8")
+
+
+def performance(paths,query,stale):
+    return report(paths or default_databases(),query,_read_db,settings()[3],stale)
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -286,7 +288,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
     stale_after = STALE_AFTER_SECONDS
 
     def do_GET(self):
-        if self.path.split("?", 1)[0] == "/api/status":
+        if self.path.split("?",1)[0]=="/api/performance":
+            try:
+                query=dict(parse_qsl(self.path.partition("?")[2]))
+                body=json.dumps(performance(self.databases,query,self.stale_after),allow_nan=False).encode()
+                self.send_response(200)
+            except ValueError:
+                body=b'{"error":"invalid range or data"}'
+                self.send_response(400)
+            self.send_header("Content-Type","application/json; charset=utf-8")
+            self.send_header("Cache-Control","no-store")
+        elif self.path.split("?", 1)[0] == "/api/status":
             body = json.dumps(aggregate_status(self.databases, stale_after=self.stale_after), sort_keys=True).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -320,11 +332,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", help="directory containing local research databases")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--stale-after", type=float, default=STALE_AFTER_SECONDS)
+    parser.add_argument("--stale-after", type=float, default=settings()[2])
+    parser.add_argument("--performance",action="store_true")
     parser.add_argument("--once", "--dump-json", action="store_true", dest="dump_json",
                         help="print one aggregate JSON snapshot and exit")
     args = parser.parse_args(argv)
     databases = default_databases(args.root)
+    if args.performance:
+        print(json.dumps(performance(databases,{},args.stale_after),indent=2))
+        return 0
     if args.dump_json:
         print(json.dumps(aggregate_status(databases, stale_after=args.stale_after), indent=2, sort_keys=True))
         return 0

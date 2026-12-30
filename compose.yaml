@@ -75,5 +75,15 @@ services:
       retries: 3
     security_opt:
       - no-new-privileges:true
+  reports:
+    image: polymarket-paper:local
+    build: .
+    profiles: ["reports"]
+    restart: unless-stopped
+    volumes:
+      - paper-data:/data
+    command: ["python","-m","analytics.monitor","--root","/data","--out","/data/reports","--interval","900"]
+    security_opt:
+      - no-new-privileges:true
 volumes:
   paper-data:

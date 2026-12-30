@@ -9,3 +9,8 @@ __pycache__
 .env
 config.json
 paper_report.csv
+reports/
+tracker.settings.json
+*.backup-*
+.mypy_cache/
+.ruff_cache/

@@ -1,5 +1,6 @@
 """Prospective NBA research. No provider requests, live orders, or portfolio writes."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from contextlib import closing
 import json
@@ -19,6 +20,7 @@ CREATE TABLE IF NOT EXISTS predictions(
  frozen REAL, mid REAL, external REAL, reversal REAL, evidence TEXT,
  execution TEXT DEFAULT 'pending', shares TEXT, cost TEXT, fees TEXT,
  payout REAL, verified REAL);
+CREATE TABLE IF NOT EXISTS trial_log(event TEXT PRIMARY KEY, latency REAL, reason TEXT);
 CREATE TABLE IF NOT EXISTS runs(at REAL, summary TEXT);
 """
 
@@ -67,51 +69,10 @@ def trial(m,book,asset,cap,p,signal,now):
 def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep):
     counts=Counter(enrolled=0,simulated=0)
     pending=[]
-    for m in markets:
-        try:
-            a=audit_market(m,clock())
-            start=epoch(m.get("gameStartTime"))
-            if not a["pass"] or not start:
-                continue
-            pair=match(a["outcomes"],start,games)
-            if not pair:
-                continue
-            counts["matched"]+=1
-            event,condition,asset=a["event_id"],a["condition_id"],a["asset_ids"][0]
-            if db.execute("SELECT 1 FROM predictions WHERE event=? OR condition=?",(event,condition)).fetchone():
-                counts["already_frozen"]+=1
-                continue
-            book=api.book(asset)
-            now=clock()
-            cutoff=min(start,epoch(pair[0]["commence_time"]))
-            if cutoff-now<=300 or not 0<=now-epoch(m["updatedAt"])<=180:
-                counts["timing_or_metadata"]+=1
-                continue
-            mid,cap=book_price(book,asset,condition,now)
-            if not .1<=mid<=.9:
-                counts["extreme_mid"]+=1
-                continue
-            consensus=compare(pair,now)
-            if consensus["status"]!="OK":
-                counts[consensus["status"]]+=1
-                continue
-            p=consensus["fair_prob_a"]
-            identity=(event,condition,asset,a["outcomes"][0],a["rules_hash"],start)
-            rev=reversal(history,identity,now,mid)
-            evidence=json.dumps(dict(rules=a["rules_hash"],provider=pair[0]["id"],
-                book_source=epoch(book["timestamp"]),ask=str(cap),consensus=consensus))
-            eligible=decimal(p)>=cap*decimal("1.02")
-            with db:
-                db.execute("""INSERT INTO predictions(event,condition,asset,outcome,start,frozen,mid,
-                    external,reversal,evidence,execution) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                    (*identity[:4],start,now,mid,p,rev,evidence,"pending" if eligible else "no_edge"))
-            counts["enrolled"]+=1
-            if eligible:
-                pending.append((m,asset,event,cap,p,now))
-        except (ValueError,KeyError,TypeError,ArithmeticError,OSError,AttributeError) as exc:
-            counts["skip_"+type(exc).__name__]+=1
-    for m,asset,event,cap,p,signal in pending:
+    def execute(m,asset,cap,p,signal):
         values=(None,None,None)
+        now=None
+        reason=None
         try:
             delay=float(m.get("secondsDelay") or 0)
             if not 0<=delay<=60:
@@ -124,13 +85,64 @@ def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep):
             f=trial(m,book,asset,cap,p,signal,now)
             values=(f["shares"],f["total_cost"],f["fees"])
             status="filled"
-            counts["simulated"]+=1
+
         except (ValueError,KeyError,TypeError,ArithmeticError,OSError,AttributeError) as exc:
             status="rejected_"+type(exc).__name__
-            counts[status]+=1
-        with db:
-            db.execute("UPDATE predictions SET execution=?,shares=?,cost=?,fees=? WHERE event=?",
-                       (status,*values,event))
+            reason=str(exc) if isinstance(exc,ValueError) else type(exc).__name__
+        return status,values,now-signal if now is not None else None,reason
+
+    # Only network calls and pure calculations run on workers. SQLite stays on the owner thread.
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for m in markets:
+            try:
+                a=audit_market(m,clock())
+                start=epoch(m.get("gameStartTime"))
+                if not a["pass"] or not start:
+                    continue
+                pair=match(a["outcomes"],start,games)
+                if not pair:
+                    continue
+                counts["matched"]+=1
+                event,condition,asset=a["event_id"],a["condition_id"],a["asset_ids"][0]
+                if db.execute("SELECT 1 FROM predictions WHERE event=? OR condition=?",(event,condition)).fetchone():
+                    counts["already_frozen"]+=1
+                    continue
+                book=api.book(asset)
+                now=clock()
+                cutoff=min(start,epoch(pair[0]["commence_time"]))
+                if cutoff-now<=300 or not 0<=now-epoch(m["updatedAt"])<=180:
+                    counts["timing_or_metadata"]+=1
+                    continue
+                mid,cap=book_price(book,asset,condition,now)
+                if not .1<=mid<=.9:
+                    counts["extreme_mid"]+=1
+                    continue
+                consensus=compare(pair,now)
+                if consensus["status"]!="OK":
+                    counts[consensus["status"]]+=1
+                    continue
+                p=consensus["fair_prob_a"]
+                identity=(event,condition,asset,a["outcomes"][0],a["rules_hash"],start)
+                rev=reversal(history,identity,now,mid)
+                evidence=json.dumps(dict(rules=a["rules_hash"],provider=pair[0]["id"],
+                    book_source=epoch(book["timestamp"]),ask=str(cap),consensus=consensus))
+                eligible=decimal(p)>=cap*decimal("1.02")
+                with db:
+                    db.execute("""INSERT INTO predictions(event,condition,asset,outcome,start,frozen,mid,
+                        external,reversal,evidence,execution) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        (*identity[:4],start,now,mid,p,rev,evidence,"pending" if eligible else "no_edge"))
+                counts["enrolled"]+=1
+                if eligible:
+                    pending.append((event,pool.submit(execute,m,asset,cap,p,now)))
+            except (ValueError,KeyError,TypeError,ArithmeticError,OSError,AttributeError) as exc:
+                counts["skip_"+type(exc).__name__]+=1
+        for event,future in pending:
+            status,values,latency,reason=future.result()
+            counts["simulated" if status=="filled" else status]+=1
+            with db:
+                db.execute("INSERT INTO trial_log VALUES(?,?,?)",(event,latency,reason))
+                db.execute("UPDATE predictions SET execution=?,shares=?,cost=?,fees=? WHERE event=?",
+                           (status,*values,event))
     return dict(counts)
 
 

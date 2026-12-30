@@ -1,4 +1,8 @@
 """Persistent, paper-only research ledger. SQLite transactions protect cash."""
+from core.config import settings
+from core.database import migrate
+from execution.checks import check
+from execution.settlements import resolve
 import csv
 import json
 import sqlite3
@@ -52,12 +56,14 @@ CREATE INDEX IF NOT EXISTS forecast_pending ON shadow_forecasts(payout,checked_a
 
 class Ledger:
     def __init__(self, path):
+        self.limits,self.switch,_,_=settings()
         self.db=sqlite3.connect(path, timeout=10, isolation_level=None)
         self.db.row_factory=sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=10000")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(_SCHEMA)
+        migrate(self.db)
 
     def __enter__(self): return self
     def __exit__(self,*args): self.db.close()
@@ -171,17 +177,22 @@ class Ledger:
     def settle_forecasts(self,api,now=None):
         """Bound one batch to 50 unique outcomes per cycle; rotate pending checks."""
         now=time.time() if now is None else now
-        rows=[dict(r) for r in self.db.execute("""SELECT * FROM shadow_forecasts WHERE payout IS NULL
-          AND (checked_at IS NULL OR checked_at<?) ORDER BY COALESCE(checked_at,0),observed_at LIMIT 50""",(now-60,))]
+        rows=[dict(r) for r in self.db.execute("""SELECT s.*,COALESCE(f.failures,0) failures
+          FROM shadow_forecasts s LEFT JOIN forecast_retries f USING(strategy,event_id)
+          WHERE payout IS NULL AND (checked_at IS NULL OR checked_at<?)
+          AND (retry_at IS NULL OR retry_at<=?)
+          ORDER BY COALESCE(checked_at,0),observed_at LIMIT 50""",(now-60,now))]
         if not rows: return {"checked":0,"resolved":0,"error":None}
-        try:
-            payouts=api.final_payouts([(r["asset_id"],r["condition_id"],r["outcome"]) for r in rows])
-        except Exception as exc:
-            return {"checked":0,"resolved":0,"error":str(exc)}
+        good,bad,errors=resolve(api,rows)
         resolved=0
         with self.tx():
-            for row in rows:
-                p=payouts.get(row["asset_id"])
+            for row in bad:
+                key=(row["strategy"],row["event_id"])
+                self.db.execute("UPDATE shadow_forecasts SET checked_at=? WHERE strategy=? AND event_id=?",(now,*key))
+                self.db.execute("INSERT OR REPLACE INTO forecast_retries VALUES(?,?,?,?)",
+                    (*key,row["failures"]+1,now+min(3600,60*2**min(6,row["failures"]))))
+            for row,p in good:
+                self.db.execute("DELETE FROM forecast_retries WHERE strategy=? AND event_id=?",(row["strategy"],row["event_id"]))
                 self.db.execute("UPDATE shadow_forecasts SET checked_at=? WHERE strategy=? AND event_id=?",(now,row["strategy"],row["event_id"]))
                 if p is not None:
                     y=decimal(p["payout"])
@@ -189,7 +200,7 @@ class Ledger:
                     resolved+=self.db.execute("""UPDATE shadow_forecasts SET verified_at=?,payout=?,settlement=?
                        WHERE strategy=? AND event_id=? AND payout IS NULL""",
                        (now,str(y),canonical(p),row["strategy"],row["event_id"])).rowcount
-        return {"checked":len(rows),"resolved":resolved,"error":None}
+        return {"checked":len(good),"resolved":resolved,"error":errors[0] if errors else None,"deferred":len(bad)}
 
     def forecast_report(self):
         from validation import prospective_report
@@ -256,6 +267,10 @@ class Ledger:
             try:
                 if not audit["pass"] or audit["rules_hash"]!=original["rules_hash"] or audit["condition_id"]!=row["condition_id"] or audit["event_id"]!=row["event_id"] or audit["asset_ids"]!=original["asset_ids"] or audit["outcomes"]!=original["outcomes"]:
                     raise ValueError("market identity/rules changed or audit failed")
+                refreshed=float(market.get("secondsDelay") or 0)
+                if not 0<=refreshed<=60 or not 0<=latency<=60:
+                    raise ValueError("unsupported market delay")
+                latency=max(latency,refreshed)
                 if received_at < row["observed_at"]+latency:
                     raise ValueError("quote taken before modeled latency")
                 if received_at-row["observed_at"] > latency+60:
@@ -301,6 +316,7 @@ class Ledger:
                           "source_quote_timestamp":book.get("timestamp"),
                           "take_profit_heuristic":str(grid_price(min(decimal(f["average_price"])+D(".10"),D(".95")),tick)),
                           "stop_heuristic":str(grid_price(max(decimal(f["average_price"])-D(".07"),D(".02")),tick))})
+                check(self.db,initial,row,market,book,f["total_cost"],received_at,self.limits,self.switch)
                 self.db.execute("UPDATE signals SET status='filled',fill=?,fill_at=?,fee_rate=? WHERE id=?",
                                 (canonical(f),received_at,rate["rate"],sid))
             except (ValueError,TypeError,KeyError,ArithmeticError) as exc:

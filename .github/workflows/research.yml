@@ -1,0 +1,29 @@
+name: Research checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install ruff mypy
+      - run: ruff check .
+      - run: mypy
+      - run: python -m unittest discover -s tests
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose --profile '*' config --quiet
+      - run: docker build -t tracker:ci .
+      - run: docker run --rm tracker:ci python main.py paper --help
+      - run: docker run --rm tracker:ci python dashboard.py --performance
+      - run: docker run --rm tracker:ci python -m analytics.compare --help
+      - run: docker run --rm tracker:ci python -c "import nba16, risk_guard, execution_research_runner, sports_odds, smart_money, stream"
