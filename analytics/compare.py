@@ -200,7 +200,9 @@ def compare(
         done = [r for r in attempts if r["settled"]]
         cost = sum(r["cost"] for r in done)
         pnl = sum(r["pnl"] for r in done)
-        matched = [baseline[r["event_id"]] for r in done]
+        # A larger paired order may clear the notional minimum when the standalone
+        # order does not. Keep its P&L but compare only observed baseline fills.
+        matched = [baseline[r["event_id"]] for r in done if r["event_id"] in baseline]
         # On the same entry, single-leg fills are identical by design. Compare selection
         # against always entering, with abstentions worth zero only when inputs exist.
         evaluable = [

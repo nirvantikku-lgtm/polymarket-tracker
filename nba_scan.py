@@ -12,6 +12,18 @@ from main import GAMMA, fetch
 from research import PublicData, audit_market, epoch
 
 
+def normalize_gamma_times(market):
+    """Gamma sometimes emits an hour-only UTC offset unsupported by Python 3.10."""
+    normalized = dict(market)
+    for field in ("gameStartTime", "updatedAt"):
+        stamp = market.get(field)
+        if isinstance(stamp, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?[+]00", stamp
+        ):
+            normalized[field] = stamp + ":00"
+    return normalized
+
+
 def discover(get, now, pages=10):
     stats, markets, cursors = Counter(), {}, set()
     params = dict(tag_id=745, closed="false", limit=50)
@@ -32,11 +44,7 @@ def discover(get, now, pages=10):
                 if str(raw.get("sportsMarketType")).lower() != "moneyline":
                     stats["other_or_unknown_type"] += 1
                     continue
-                # Normalize Gamma hour-only UTC offsets for older Python parsers.
-                stamp = raw.get("gameStartTime")
-                if isinstance(stamp, str) and re.fullmatch(
-                        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?[+]00", stamp):
-                    raw = dict(raw, gameStartTime=stamp + ":00")
+                raw = normalize_gamma_times(raw)
                 start = epoch(raw.get("gameStartTime"))
                 if not start or start <= now:
                     stats["missing_or_started"] += 1

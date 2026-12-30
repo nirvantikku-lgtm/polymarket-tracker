@@ -1,5 +1,6 @@
 """Regression tests for PR 1 (v0.18 hardening off commit 52ad694)."""
 
+from datetime import datetime, timezone
 from decimal import Decimal as D
 import http.client
 import json
@@ -367,7 +368,7 @@ class ExecutionAndRiskTests(unittest.TestCase):
         api.book.side_effect = [b, dict(b, timestamp=T + 5)]
         fresh = dict(m, updatedAt=T)
         res = nba_scan(
-            db, hist, [m], [g], api, iter([T, T, T, T + 5]).__next__, lambda _: None,
+            db, hist, [m], [g], api, iter([T, T, T, T, T + 5]).__next__, lambda _: None,
             refresh=lambda slug: fresh,
         )
         self.assertEqual((res["enrolled"], res["simulated"]), (1, 1))
@@ -377,7 +378,7 @@ class ExecutionAndRiskTests(unittest.TestCase):
         api2 = Mock()
         api2.book.side_effect = [b2]
         res2 = nba_scan(
-            db2, hist2, [m2], [g2], api2, iter([T, T]).__next__, lambda _: None,
+            db2, hist2, [m2], [g2], api2, lambda: T, lambda _: None,
             refresh=lambda slug: dict(m2, updatedAt=T, description="rules v2 CHANGED"),
         )
         self.assertEqual((res2["enrolled"], res2["market_changed"]), (0, 1))
@@ -387,10 +388,65 @@ class ExecutionAndRiskTests(unittest.TestCase):
         api3 = Mock()
         api3.book.side_effect = [b3]
         res3 = nba_scan(
-            db3, hist3, [m3], [g3], api3, iter([T, T]).__next__, lambda _: None,
+            db3, hist3, [m3], [g3], api3, lambda: T, lambda _: None,
             refresh=lambda slug: dict(m3, updatedAt=T - 181),
         )
         self.assertEqual((res3["enrolled"], res3["timing_or_metadata"]), (0, 1))
+
+    def test_gamma_refresh_hour_only_utc_and_signal_clock(self):
+        start = datetime(2026, 12, 31, tzinfo=timezone.utc).timestamp()
+        now = start - 900
+        db, hist, m, game, book = self._nba_fixture()
+        m.update(gameStartTime="2026-12-31 00:00:00+00:00", updatedAt=now - 508)
+        game["commence_time"] = start
+        for bm in game["bookmakers"]:
+            bm["last_update"] = now
+        api = Mock()
+        api.book.side_effect = [dict(book, timestamp=now), dict(book, timestamp=now + 11)]
+        clock = [now]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        def refresh(slug):
+            if clock[0] == now:
+                sleep(6)  # HTTP time must not count as post-decision latency.
+            return dict(m, gameStartTime="2026-12-31 00:00:00+00",
+                        updatedAt="2026-12-30 23:42:33+00")
+
+        result = nba_scan(db, hist, [m], [game], api, lambda: clock[0], sleep, refresh)
+        self.assertEqual(result["simulated"], 1)
+        row = db.execute("SELECT start,frozen FROM predictions").fetchone()
+        self.assertEqual(tuple(row), (start, now + 6))
+        self.assertEqual(db.execute("SELECT latency FROM trial_log").fetchone()[0], 5)
+
+    def test_delayed_refresh_rechecks_bounds_before_freezing(self):
+        # Metadata age before HTTP, elapsed HTTP time, seconds to tip, book age, enrollment.
+        for age, delay, until, book_age, expected in (
+            (179, 3, 900, 0, 0),  # 182 seconds old at receipt
+            (177, 3, 900, 0, 1),  # 180 inclusive
+            (178, 3, 900, 0, 0),
+            (-3, 3, 900, 0, 1),   # updated exactly at receipt
+            (-4, 3, 900, 0, 0),
+            (10, 3, 303, 0, 0),   # cutoff is exclusive
+            (10, 3, 304, 0, 1),
+            (10, 3, 900, 27, 1),  # book age 30 inclusive
+            (10, 3, 900, 28, 0),
+        ):
+            with self.subTest(age=age, delay=delay, until=until, book_age=book_age):
+                db, hist, m, game, book = self._nba_fixture(T - 508)
+                m["gameStartTime"] = game["commence_time"] = T + until
+                api = Mock()
+                api.book.return_value = dict(book, timestamp=T - book_age)
+                now = [T]
+
+                def refresh(slug):
+                    now[0] += delay
+                    return dict(m, updatedAt=T - age)
+
+                result = nba_scan(db, hist, [m], [game], api, lambda: now[0], lambda _: None, refresh)
+                self.assertEqual(result["enrolled"], expected)
+                self.assertEqual(db.execute("SELECT count(*) FROM predictions").fetchone()[0], expected)
 
     def test_read_only_stream_report_and_replay_missing_tables(self):
         with tempfile.TemporaryDirectory() as d:
@@ -594,6 +650,31 @@ class ReportingAndComparisonTests(unittest.TestCase):
         self.assertEqual(
             res_skew["strategies"]["paired_arb"]["outcomes"], {"pair_skew_rejected": 1}
         )
+
+    def test_improved_price_can_close_pair_without_standalone_baseline(self):
+        def quotes(event, improved):
+            rows = []
+            for side, price in (("a", .69), ("b", .29)):
+                for seq, t in enumerate((0, 15, 25, 45)):
+                    ask = .68 if improved and side == "a" and t == 25 else price
+                    rows.append(dict(quote(t, seq, asset=event + side, event=event,
+                                           bid=round(ask - .01, 2), ask=ask), condition_id=event))
+            return rows
+
+        rows = quotes("x", True)
+        strategies = compare(rows, {"xa": "xb"}, [])["strategies"]
+        self.assertEqual(strategies["market"]["outcomes"], {"entry_below_min_notional": 1})
+        pair = strategies["paired_arb"]
+        self.assertEqual(pair["closed"], 1)
+        self.assertIsNotNone(pair["pnl"])
+        self.assertIsNone(pair["matched_market_roi"])
+        self.assertIsNone(pair["incremental_pnl_per_event"])
+        self.assertEqual(pair["evaluable_events"], 0)
+
+        mixed = compare(rows + quotes("y", False), {"xa": "xb", "ya": "yb"}, [])["strategies"]
+        self.assertEqual(mixed["paired_arb"]["closed"], 2)
+        self.assertEqual(mixed["paired_arb"]["evaluable_events"], 1)
+        self.assertEqual(mixed["paired_arb"]["matched_market_roi"], mixed["market"]["roi"])
 
     def test_compare_paired_sizing_symmetric_and_entry_exit_skew(self):
         # Asymmetric quotes: 0.70 + 0.25 = 0.95 < 1.00.
