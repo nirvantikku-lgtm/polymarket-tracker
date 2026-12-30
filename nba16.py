@@ -3,13 +3,14 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 from contextlib import closing
+import http.client
 import json
 from pathlib import Path
 import sqlite3
 import time
 
 from forward15 import score, settle
-from main import fetch
+from main import fetch, market_by_slug
 from nba_feed import match, compare
 from nba_scan import discover
 from research import PublicData, audit_market, decimal, epoch, fee_assumption, simulate_buy, validate_book
@@ -66,10 +67,11 @@ def trial(m,book,asset,cap,p,signal,now):
 
 
 
-def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep):
+def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep,refresh=None):
     counts=Counter(enrolled=0,simulated=0)
     pending=[]
-    def execute(m,asset,cap,p,signal):
+    exec_errors=(ValueError,KeyError,TypeError,ArithmeticError,OSError,AttributeError,http.client.HTTPException)
+    def execute(m,a_orig,asset,cap,p,signal):
         values=(None,None,None)
         now=None
         reason=None
@@ -78,15 +80,34 @@ def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep):
             if not 0<=delay<=60:
                 raise ValueError("delay")
             sleep(max(0,signal+max(5,delay)-clock()))
+            refreshed=m
+            if refresh is not None:
+                slug=m.get("slug")
+                if not slug:
+                    raise ValueError("missing_slug")
+                refreshed=refresh(slug)
+                if not refreshed:
+                    raise ValueError("market_missing")
             book=api.book(asset)
             now=clock()
-            if now-epoch(m["updatedAt"])>180:
+            if refresh is not None:
+                a_now=audit_market(refreshed,now)
+                if (not a_now["pass"]
+                        or any(a_now[k]!=a_orig[k] for k in ("condition_id","event_id","asset_ids","outcomes","rules_hash"))):
+                    raise ValueError("market_changed")
+                new_delay=float(refreshed.get("secondsDelay") or 0)
+                if not 0<=new_delay<=60 or new_delay>delay:
+                    raise ValueError("delay")
+                if fee_assumption(m)[0]!=fee_assumption(refreshed)[0]:
+                    raise ValueError("fee_changed")
+            updated=epoch(refreshed.get("updatedAt"))
+            if updated is None or not 0<=now-updated<=180:
                 raise ValueError("metadata")
-            f=trial(m,book,asset,cap,p,signal,now)
+            f=trial(refreshed,book,asset,cap,p,signal,now)
             values=(f["shares"],f["total_cost"],f["fees"])
             status="filled"
 
-        except (ValueError,KeyError,TypeError,ArithmeticError,OSError,AttributeError) as exc:
+        except exec_errors as exc:
             status="rejected_"+type(exc).__name__
             reason=str(exc) if isinstance(exc,ValueError) else type(exc).__name__
         return status,values,now-signal if now is not None else None,reason
@@ -133,14 +154,14 @@ def scan(db,history,markets,games,api,clock=time.time,sleep=time.sleep):
                         (*identity[:4],start,now,mid,p,rev,evidence,"pending" if eligible else "no_edge"))
                 counts["enrolled"]+=1
                 if eligible:
-                    pending.append((event,pool.submit(execute,m,asset,cap,p,now)))
-            except (ValueError,KeyError,TypeError,ArithmeticError,OSError,AttributeError) as exc:
+                    pending.append((event,pool.submit(execute,m,a,asset,cap,p,now)))
+            except exec_errors as exc:
                 counts["skip_"+type(exc).__name__]+=1
         for event,future in pending:
             status,values,latency,reason=future.result()
             counts["simulated" if status=="filled" else status]+=1
             with db:
-                db.execute("INSERT INTO trial_log VALUES(?,?,?)",(event,latency,reason))
+                db.execute("INSERT OR IGNORE INTO trial_log VALUES(?,?,?)",(event,latency,reason))
                 db.execute("UPDATE predictions SET execution=?,shares=?,cost=?,fees=? WHERE event=?",
                            (status,*values,event))
     return dict(counts)
@@ -168,7 +189,7 @@ def cycle(root,db,api):
     if time.time()-r["at"]>120:
         return {"status":"feed expired during discovery"}
     with closing(reader(root/"nba-observations-v1.sqlite3")) as history:
-        return scan(db,history,markets,json.loads(r["games"]),api)
+        return scan(db,history,markets,json.loads(r["games"]),api,refresh=market_by_slug)
 
 
 def lab_errors(root):

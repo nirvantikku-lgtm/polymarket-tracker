@@ -610,7 +610,9 @@ def paper_command(args):
         raise ValueError("--latency-seconds must be 0 to 60")
     api = PublicData(fetch)
     path = args.db or (str(Path(args.file).with_suffix(".sqlite3")) if args.file!=PAPER_DEFAULT else DEFAULT_DB)
-    with Ledger(path) as ledger:
+    read_only_actions = {"health","backup","stream-report","replay","report","performance","validate","forecast","list","export"}
+    read_only = args.action in read_only_actions
+    with Ledger(path, read_only=read_only) as ledger:
         if args.action=="health":
             from operations import health_report
             result=health_report(ledger)
@@ -629,10 +631,11 @@ def paper_command(args):
                     if args.action=="study-start" else study_reports(ledger,args.study_strategy))
             print(json.dumps(result,indent=2))
             return
-        migration=ledger.import_legacy(args.file)
-        if migration["invalid"]:
-            print(f"Skipped {migration['invalid']} invalid legacy records",file=sys.stderr)
-        ledger.expire_pending()
+        if not read_only:
+            migration=ledger.import_legacy(args.file)
+            if migration["invalid"]:
+                print(f"Skipped {migration['invalid']} invalid legacy records",file=sys.stderr)
+            ledger.expire_pending()
         if args.action=="replay":
             from replay import replay_run
             print(json.dumps(replay_run(ledger,args.stream_run,args.replay_latency,args.replay_horizon,args.replay_budget,args.fee_bps),indent=2))

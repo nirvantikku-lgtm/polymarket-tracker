@@ -12,8 +12,8 @@
 <label>Max price<input name="high" type="number" min="0" max="1" step=".01" value="1"></label>
 <button>Apply filters</button></form>
 <p id="alerts" role="status"></p>
-<article><h2>Execution and settled returns</h2><div class="scroll"><table><thead><tr><th>Portfolio / model</th><th>Events</th><th>Fill rate</th><th>Rejected</th><th>Net P&L $</th><th>ROI</th><th>95% ROI interval</th><th>Drawdown $</th><th>Open cost $</th><th>Fees $</th><th>Slip (pt)</th><th>Close (pt)</th></tr></thead><tbody id="rows"></tbody></table></div>
-<p id="empty">Waiting for data…</p><small>Drawdown uses realized results. Close measures the pre-event midpoint minus entry price. Intervals resample settled events. Small samples can be misleading.</small></article>
+<article><h2>Execution and settled returns</h2><div class="scroll"><table><thead><tr><th>Portfolio / model</th><th>Events</th><th>Fill rate</th><th>Rejected</th><th>Net P&L $</th><th>ROI</th><th>95% ROI interval</th><th>Realized DD $</th><th>Open cost $</th><th>Fees $</th><th>Slip (pt)</th><th>Net Close (pt)</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p id="empty">Waiting for data…</p><small>Realized DD uses settled fills only; marked drawdown requires persisted MTM history. Net Close measures pre-event midpoint minus fee-inclusive effective entry (total cost / shares). Holm p adjusts across all unfiltered strategies. Intervals resample settled events. Small samples can be misleading.</small></article>
 <div id="cards"></div><details><summary>Data sources and research diagnostics</summary><pre id="health"></pre></details></main>
 <script>
 const by=id=>document.getElementById(id), form=by('filters');
@@ -23,7 +23,7 @@ function render(r){
  let select=form.elements.strategy;
  if(!Array.from(select.options).some(o=>o.value===r.strategy))select.add(new Option(r.strategy,r.strategy));
  let tr=add(by('rows'),'tr','');
- for(let value of [r.strategy,r.events,pct(r.fill_rate),r.rejected,fmt(r.pnl),pct(r.roi),r.roi_ci?.map(pct).join(' to ')??'—',fmt(r.drawdown),fmt(r.exposure),fmt(r.fees),fmt(r.slippage),fmt(r.closing_points)])add(tr,'td',value);
+ for(let value of [r.strategy,r.events,pct(r.fill_rate),r.rejected,fmt(r.pnl),pct(r.roi),r.roi_ci?.map(pct).join(' to ')??'—',fmt(r.realized_drawdown??r.drawdown),fmt(r.exposure),fmt(r.fees),fmt(r.slippage),fmt(r.closing_points)])add(tr,'td',value);
  let card=add(by('cards'),'article','');add(card,'h2',r.strategy);
  let line=add(card,'div','');line.className='line';
  for(let [label,value] of [['Brier',fmt(r.scores.brier,3)],['Baseline',fmt(r.scores.baseline_brier,3)],['Holm p',fmt(r.holm_p,3)],['Test folds',r.folds.length]])add(add(line,'div',label),'b',value);

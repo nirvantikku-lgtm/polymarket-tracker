@@ -9,6 +9,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+from validation import _clip
+
 MIN_SETTLED_WARNING = 30
 
 
@@ -120,7 +122,7 @@ def _category(pick):
 
 
 def _logloss(p,y):
-    p=min(1-1e-9,max(1e-9,p))
+    p=_clip(p)
     return -(y*math.log(p)+(1-y)*math.log(1-p))
 
 
