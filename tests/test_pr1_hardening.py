@@ -1,0 +1,478 @@
+"""Regression tests for PR 1 (v0.18 hardening off commit 52ad694)."""
+
+from decimal import Decimal as D
+import http.client
+import json
+import math
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+from analytics.compare import compare
+from analytics.performance import report
+from dashboard import _dip_db, _read_db
+from execution.settlements import resolve, resolve_batch
+from nba16 import SCHEMA as NBA_SCHEMA, scan as nba_scan
+from nba_observe import SCHEMA as HISTORY_SCHEMA
+from paper import Ledger
+from research import audit_market
+from risk_guard import RiskLimits
+from strategy_audit import _logloss
+from study import start_study
+from test_replay_odds import quote
+from test_research import T, book, market, pick
+
+
+class ReadOnlyAndMigrationTests(unittest.TestCase):
+    def test_read_only_ledger_never_writes_or_migrates(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "legacy.sqlite3"
+            with sqlite3.connect(path) as db:
+                db.executescript(
+                    """
+                    CREATE TABLE account (id INTEGER PRIMARY KEY, initial_cash TEXT NOT NULL);
+                    INSERT INTO account VALUES(1, '100');
+                    CREATE TABLE signals (
+                        id TEXT PRIMARY KEY, observed_at REAL, decision TEXT, status TEXT,
+                        reason TEXT, condition_id TEXT, asset_id TEXT, event_id TEXT,
+                        outcome TEXT, probability REAL, baseline REAL, cutoff REAL,
+                        model_version TEXT, payload TEXT, legacy INTEGER DEFAULT 0,
+                        fill TEXT, fill_at REAL, fee_rate TEXT, payout TEXT,
+                        settled_at REAL, settlement TEXT
+                    );
+                    CREATE TABLE scan_runs (
+                        id INTEGER PRIMARY KEY, started_at REAL, completed_at REAL,
+                        strategy TEXT, status TEXT, summary TEXT, payload TEXT
+                    );
+                    CREATE TABLE observations (
+                        id INTEGER PRIMARY KEY, signal_id TEXT, horizon TEXT,
+                        observed_at REAL, mid TEXT, bid TEXT, exit_value TEXT, raw_book TEXT
+                    );
+                    CREATE TABLE shadow_forecasts (
+                        strategy TEXT, event_id TEXT, condition_id TEXT, asset_id TEXT,
+                        outcome TEXT, observed_at REAL, probability REAL, baseline REAL,
+                        payload TEXT, checked_at REAL, verified_at REAL, payout TEXT, settlement TEXT,
+                        PRIMARY KEY(strategy, event_id)
+                    );
+                    """
+                )
+            with Ledger(path, read_only=True) as ro:
+                self.assertEqual(ro.cash(), D("100"))
+                tables = {
+                    r[0]
+                    for r in ro.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                self.assertNotIn("ledger_migrations", tables)
+                self.assertNotIn("fill_checks", tables)
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro.db.execute("INSERT INTO account VALUES(2, '50')")
+            with self.assertRaises(FileNotFoundError):
+                Ledger(Path(d) / "missing.sqlite3", read_only=True)
+
+    def test_locked_study_triggers_preserved_on_reopen(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "paper.sqlite3"
+            with Ledger(path) as l:
+                l.init_account(100)
+                start_study(l, "v0.5-test-study", days=30, followup=30, mode="raw", now=T)
+            with Ledger(path, read_only=True) as ro:
+                row = ro.db.execute(
+                    "SELECT final_report FROM forecast_studies WHERE strategy='v0.5-test-study'"
+                ).fetchone()
+                self.assertIsNone(row[0])
+            with Ledger(path) as rw:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    rw.db.execute("DELETE FROM forecast_studies WHERE strategy='v0.5-test-study'")
+
+
+class ExecutionAndRiskTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "paper.sqlite3"
+        self.l = Ledger(self.path)
+        self.addCleanup(self.l.db.close)
+        self.l.init_account(100)
+
+    def _insert_settled(self, sid, event_id, settled_at, cost, shares, payout):
+        fill = json.dumps(
+            {
+                "shares": str(shares),
+                "total_cost": str(cost),
+                "fees": "0.10",
+                "average_price": str(D(str(cost)) / D(str(shares))),
+            }
+        )
+        self.l.db.execute(
+            """INSERT INTO signals
+            (id,observed_at,decision,status,condition_id,asset_id,event_id,outcome,
+             probability,baseline,model_version,payload,fill,fill_at,fee_rate,payout,settled_at)
+            VALUES(?,?,'TRADE_CANDIDATE','settled','c','a',?,'Yes',0.6,0.5,'m','{}',?,?, '0.01',?,?)""",
+            (sid, T, event_id, fill, T + 5, str(payout), settled_at),
+        )
+
+    def test_simultaneous_losses_and_breakeven_preserve_streak(self):
+        # Two distinct losses at the exact same settled_at plus a break-even fill
+        # must produce consecutive_losses == 2 (not collapsed to 1 and not reset by 0 PnL).
+        self._insert_settled("s1", "e1", T + 100, "2.00", "4.00", "0")
+        self._insert_settled("s2", "e2", T + 100, "2.00", "4.00", "0")
+        self._insert_settled("s3", "e3", T + 101, "2.00", "4.00", "0.5")  # 0 PnL
+        self.l.limits = RiskLimits(max_consecutive_losses=2, cooldown_seconds=3600)
+        row, _ = self.l.record(
+            pick(question="NBA Game", liquidity=2000), T + 150, market(events=[{"id": "e4"}])
+        )
+        filled = self.l.fill(
+            row["id"], market(events=[{"id": "e4"}], updatedAt=T + 155), book(T + 155), T + 155, 5
+        )
+        self.assertEqual(filled["status"], "rejected")
+        self.assertIn("cooldown", filled["reason"])
+        details = json.loads(
+            self.l.db.execute(
+                "SELECT details FROM fill_checks WHERE signal_id=?", (row["id"],)
+            ).fetchone()[0]
+        )
+        self.assertEqual(details["state"]["consecutive_losses"], 2)
+        self.assertEqual(details["diagnostics"]["drawdown_basis"], "realized_only")
+        self.assertIsNone(details["diagnostics"]["marked_drawdown"])
+        self.assertTrue(any("max_data_age_seconds=60" in w for w in details["diagnostics"]["warnings"]))
+
+    def test_strict_60s_metadata_limit_not_loosened(self):
+        # 61-180s metadata must still HALT under unchanged max_data_age_seconds=60.
+        self.l.limits = RiskLimits()  # default 60s
+        row, _ = self.l.record(pick(question="NBA", liquidity=2000), T, market(updatedAt=T))
+        filled = self.l.fill(
+            row["id"],
+            market(updatedAt=T - 90),
+            book(T + 5),
+            T + 5,
+            5,
+        )
+        self.assertEqual(filled["status"], "rejected")
+        self.assertIn("stale", filled["reason"])
+        decision = self.l.db.execute(
+            "SELECT decision FROM fill_checks WHERE signal_id=?", (row["id"],)
+        ).fetchone()[0]
+        self.assertEqual(decision, "HALT")
+
+    def test_nba16_refreshes_market_metadata_post_sleep(self):
+        db = sqlite3.connect(":memory:")
+        hist = sqlite3.connect(":memory:")
+        db.row_factory = hist.row_factory = sqlite3.Row
+        db.executescript(NBA_SCHEMA)
+        hist.executescript(HISTORY_SCHEMA)
+        self.addCleanup(db.close)
+        self.addCleanup(hist.close)
+        m = dict(
+            slug="raptors-pelicans",
+            conditionId="c",
+            outcomes=["Raptors", "Pelicans"],
+            clobTokenIds=["a", "b"],
+            active=True,
+            closed=False,
+            description="rules v1",
+            resolutionSource="league",
+            eventId="e",
+            updatedAt=T,
+            gameStartTime=T + 900,
+            outcomePrices=[0.4, 0.6],
+            feesEnabled=False,
+            orderMinSize=5,
+        )
+        g = dict(
+            id="g",
+            sport_key="basketball_nba",
+            home_team="Toronto Raptors",
+            away_team="New Orleans Pelicans",
+            commence_time=T + 900,
+            bookmakers=[
+                dict(
+                    key=k,
+                    last_update=T,
+                    markets=[
+                        dict(
+                            key="h2h",
+                            outcomes=[
+                                dict(name="Toronto Raptors", price=1.8),
+                                dict(name="New Orleans Pelicans", price=2.1),
+                            ],
+                        )
+                    ],
+                )
+                for k in "ABC"
+            ],
+        )
+        b = dict(
+            market="c",
+            asset_id="a",
+            timestamp=T,
+            bids=[dict(price=".49", size=50)],
+            asks=[dict(price=".51", size=50)],
+            min_order_size=5,
+        )
+        api = Mock()
+        api.book.side_effect = [b, dict(b, timestamp=T + 5)]
+        # Rules changed during sleep -> must reject fill instead of using stale snapshot.
+        changed = dict(m, description="rules v2 CHANGED", updatedAt=T + 5)
+        res = nba_scan(
+            db,
+            hist,
+            [m],
+            [g],
+            api,
+            iter([T, T, T, T + 5]).__next__,
+            lambda _: None,
+            refresh=lambda slug: changed,
+        )
+        self.assertEqual(res["simulated"], 0)
+        self.assertEqual(
+            db.execute("SELECT reason FROM trial_log WHERE event='e'").fetchone()[0],
+            "market_changed",
+        )
+
+    def test_nba16_catches_http_exception(self):
+        db = sqlite3.connect(":memory:")
+        hist = sqlite3.connect(":memory:")
+        db.row_factory = hist.row_factory = sqlite3.Row
+        db.executescript(NBA_SCHEMA)
+        hist.executescript(HISTORY_SCHEMA)
+        self.addCleanup(db.close)
+        self.addCleanup(hist.close)
+        m = dict(
+            slug="raptors-pelicans",
+            conditionId="c",
+            outcomes=["Raptors", "Pelicans"],
+            clobTokenIds=["a", "b"],
+            active=True,
+            closed=False,
+            description="rules",
+            resolutionSource="league",
+            eventId="e",
+            updatedAt=T,
+            gameStartTime=T + 900,
+            outcomePrices=[0.4, 0.6],
+            feesEnabled=False,
+            orderMinSize=5,
+        )
+        g = dict(
+            id="g",
+            sport_key="basketball_nba",
+            home_team="Toronto Raptors",
+            away_team="New Orleans Pelicans",
+            commence_time=T + 900,
+            bookmakers=[
+                dict(
+                    key=k,
+                    last_update=T,
+                    markets=[
+                        dict(
+                            key="h2h",
+                            outcomes=[
+                                dict(name="Toronto Raptors", price=1.8),
+                                dict(name="New Orleans Pelicans", price=2.1),
+                            ],
+                        )
+                    ],
+                )
+                for k in "ABC"
+            ],
+        )
+        b = dict(
+            market="c",
+            asset_id="a",
+            timestamp=T,
+            bids=[dict(price=".49", size=50)],
+            asks=[dict(price=".51", size=50)],
+            min_order_size=5,
+        )
+        api = Mock()
+        api.book.side_effect = [b, http.client.RemoteDisconnected("closed")]
+        res = nba_scan(
+            db,
+            hist,
+            [m],
+            [g],
+            api,
+            iter([T, T, T, T + 5]).__next__,
+            lambda _: None,
+            refresh=lambda slug: dict(m, updatedAt=T + 5),
+        )
+        self.assertEqual(res["simulated"], 0)
+        self.assertEqual(res["rejected_RemoteDisconnected"], 1)
+
+
+class SettlementRetryTests(unittest.TestCase):
+    def test_unvisited_rows_not_penalized_and_transient_not_exponential(self):
+        rows = [
+            {"strategy": "m", "event_id": str(i), "asset_id": str(i), "condition_id": "c", "outcome": "Yes"}
+            for i in range(16)
+        ]
+        # Force every malformed call to fail so call budget (max_calls=3) runs out.
+        api = Mock()
+        api.final_payouts.side_effect = ValueError("bad json")
+        good, malformed, transient, unvisited, _ = resolve_batch(api, rows, max_calls=3)
+        self.assertEqual(good, [])
+        self.assertEqual(transient, [])
+        self.assertEqual(malformed, [])
+        self.assertEqual(len(unvisited), 16)
+        # Backward-compat wrapper still returns 3-tuple.
+        g2, b2, _ = resolve(api, rows)
+        self.assertEqual((g2, len(b2)), ([], 16))
+
+        # Transient error stops immediately (1 call, no bisection) and labels transient.
+        api2 = Mock()
+        api2.final_payouts.side_effect = TimeoutError("timeout")
+        g, m, tr, un, errs = resolve_batch(api2, rows, max_calls=15)
+        self.assertEqual(api2.final_payouts.call_count, 1)
+        self.assertEqual((g, m, un, len(tr), errs), ([], [], [], 16, ["TimeoutError"]))
+
+    def test_settle_forecasts_leaves_unvisited_untouched_and_transient_flat_backoff(self):
+        with tempfile.TemporaryDirectory() as d, Ledger(Path(d) / "p.sqlite3") as l:
+            for i in range(2):
+                audit = audit_market(market(events=[{"id": str(i)}], clobTokenIds=[str(i), "b"]), T)
+                l.add_forecasts("m", T + i, [(pick(), audit)])
+            api = Mock()
+            api.final_payouts.side_effect = TimeoutError("503")
+            r = l.settle_forecasts(api, T + 100)
+            self.assertEqual((r["transient"], r["malformed"], r["unvisited"]), (2, 0, 0))
+            retries = l.db.execute("SELECT failures, retry_at FROM forecast_retries").fetchall()
+            self.assertEqual([(x[0], x[1]) for x in retries], [(0, T + 160), (0, T + 160)])
+
+    def test_paper_settle_classifies_transient_and_malformed_backoff(self):
+        with tempfile.TemporaryDirectory() as d, Ledger(Path(d) / "p.sqlite3") as l:
+            l.init_account(100)
+            row, _ = l.record(pick(question="NBA", liquidity=2000), T, market())
+            filled = l.fill(row["id"], market(), book(), T + 5, 5)
+            self.assertEqual(filled["status"], "filled")
+            api = Mock()
+            api.final_payout.side_effect = TimeoutError("net down")
+            r1 = l.settle(api, T + 10)
+            self.assertEqual(r1["errors"][0]["kind"], "transient")
+            r2 = l.settle(api, T + 20)
+            self.assertEqual(r2["deferred"], 1)
+            self.assertEqual(api.final_payout.call_count, 1)
+
+
+class ReportingAndComparisonTests(unittest.TestCase):
+    def _seed_signal(self, l, sid, event_id, model, avg_price, total_cost, shares, closing, payout, settled_at):
+        fill = json.dumps(
+            {
+                "shares": str(shares),
+                "total_cost": str(total_cost),
+                "fees": str(round(total_cost - avg_price * shares, 5)),
+                "average_price": str(avg_price),
+                "slippage_vs_signal_points": "0.0",
+            }
+        )
+        payload = json.dumps({"pick": {"question": "NBA Game", "liquidity": 5000}})
+        l.db.execute(
+            """INSERT INTO signals
+            (id,observed_at,decision,status,condition_id,asset_id,event_id,outcome,
+             probability,baseline,model_version,payload,fill,fill_at,fee_rate,payout,settled_at)
+            VALUES(?,?,'TRADE_CANDIDATE','settled','c','a',?,'Yes',0.6,0.5,?,?,?,?,'0.05',?,?)""",
+            (sid, T, event_id, model, payload, fill, T + 5, str(payout), settled_at),
+        )
+        if closing is not None:
+            l.db.execute(
+                "INSERT INTO observations(signal_id,horizon,observed_at,mid,bid,raw_book) VALUES(?,?,?,?,?,?)",
+                (sid, "pre_event", T + 20, str(closing), str(closing - 0.01), "{}"),
+            )
+
+    def test_clv_fee_inclusive_global_holm_drawdown_and_fractional(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "paper.sqlite3"
+            with Ledger(p) as l:
+                l.init_account(100)
+                # Entry avg_price=0.50, fee=0.0125/sh => effective_entry=0.5125, closing=0.52.
+                # Net CLV = +0.75 pts (NOT gross +2.00 pts).
+                self._seed_signal(l, "a1", "e1", "m1", 0.50, 5.125, 10.0, 0.52, 1.0, T + 100)
+                self._seed_signal(l, "a2", "e2", "m1", 0.50, 5.125, 10.0, 0.52, 0.5, T + 101)
+                # Add a second strategy so global Holm denominator is tested across >1 strategies.
+                for i in range(35):
+                    self._seed_signal(
+                        l, f"b{i}", f"eb{i}", "m2", 0.50, 5.0, 10.0, 0.50, 1.0, T + 200 + i
+                    )
+                    self._seed_signal(
+                        l, f"c{i}", f"ec{i}", "m3", 0.50, 5.0, 10.0, 0.50, 1.0, T + 300 + i
+                    )
+            paths = {"paper": p, "dip_arb": Path(d) / "dip.sqlite3"}
+            full = report(paths, {}, _read_db, draws=100, stale=900)
+            self.assertEqual(full["skipped_sources"], ["dip_arb"])
+            self.assertEqual(full["holm_denominator"], 2)
+            by_name = {r["strategy"]: r for r in full["strategies"]}
+            m1 = by_name["paper / m1"]
+            self.assertAlmostEqual(m1["closing_points"], 0.75, places=6)
+            self.assertAlmostEqual(m1["closing_points_gross"], 2.0, places=6)
+            self.assertAlmostEqual(m1["closing_fee_drag_points"], 1.25, places=6)
+            self.assertAlmostEqual(
+                m1["closing_logit"], math.log(0.52 / 0.48) - math.log(0.5125 / 0.4875), places=6
+            )
+            self.assertAlmostEqual(m1["closing_ev"], 0.52 / 0.5125 - 1.0, places=6)
+            self.assertEqual(m1["fractional_excluded"], 1)
+            self.assertEqual(m1["drawdown_basis"], "realized_only_no_mtm_history")
+            self.assertIsNone(m1["marked_drawdown"])
+            # Filtering to m2 must NOT drop holm_p denominator from 2 to 1.
+            filtered = report(paths, {"strategy": "paper / m2"}, _read_db, draws=100, stale=900)
+            self.assertEqual(len(filtered["strategies"]), 1)
+            self.assertEqual(filtered["strategies"][0]["holm_denominator"], 2)
+            self.assertEqual(
+                filtered["strategies"][0]["holm_p"], by_name["paper / m2"]["holm_p"]
+            )
+
+    def test_strategy_audit_logloss_matches_validation_clipping(self):
+        self.assertAlmostEqual(_logloss(0.0, 1.0), -math.log(1e-6), places=9)
+
+    def test_dip_db_does_not_claim_net_loss_is_max_drawdown(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(
+            """
+            CREATE TABLE dip_arb_runs(id INTEGER PRIMARY KEY, starting_cash REAL, config_json TEXT);
+            INSERT INTO dip_arb_runs VALUES(1, 100, '{}');
+            CREATE TABLE dip_arb_events(
+                id INTEGER PRIMARY KEY, timestamp TEXT, leg_status TEXT,
+                exit_or_settlement_pnl REAL, details_json TEXT
+            );
+            INSERT INTO dip_arb_events VALUES(1, '2026-12-29T00:00:00Z', 'CLOSED', -5.0, '{}');
+            """
+        )
+        res = _dip_db(db, T)
+        self.assertIsNone(res["max_drawdown"])
+        self.assertEqual(res["net_loss_from_start"], 5.0)
+        self.assertIn("not_peak_to_trough", res["drawdown_basis"])
+        db.close()
+
+    def test_compare_enforces_curve_fees_min_notional_and_pair_skew(self):
+        rows = [
+            dict(quote(t, i, asset=a, bid=0.19, ask=0.20), condition_id="c")
+            for a in "ab"
+            for i, t in enumerate([0, 15, 20, 35])
+        ]
+        # Explicit 5 shares at $0.20 = $1.00 notional < $5.00 minimum -> must reject.
+        res_min = compare(rows, {}, [], shares=5, min_shares=5, min_notional=5)
+        self.assertEqual(
+            res_min["strategies"]["market"]["outcomes"], {"entry_below_min_notional": 1}
+        )
+        # Curve fee model (rate=0.05 => fee at p=0.50 is 1.25c/sh vs 0.5c flat @ 100bps).
+        rows50 = [
+            dict(quote(t, i, asset=a, bid=0.49, ask=0.50), condition_id="c")
+            for a in "ab"
+            for i, t in enumerate([0, 15, 20, 35])
+        ]
+        res_curve = compare(rows50, {}, [], fee_model={"kind": "curve", "rate": "0.05"})
+        self.assertEqual(res_curve["fee_mode"], "curve")
+        # 10 shares buy @0.50 (fee 0.125) + sell @0.49 (fee 0.12495) => worse than 0 fee.
+        self.assertLess(res_curve["strategies"]["market"]["pnl"], -0.30)
+        # Pair timestamp skew > 2s must reject paired_arb explicitly.
+        skewed = [
+            dict(quote(t, i, asset="a", bid=0.46, ask=0.47), condition_id="c")
+            for i, t in enumerate([0, 15, 20, 35])
+        ] + [
+            dict(quote(t, i, asset="b", bid=0.46, ask=0.47), condition_id="c", source_at=T + t - 5)
+            for i, t in enumerate([0, 15, 20, 35])
+        ]
+        res_skew = compare(skewed, {"a": "b"}, [])
+        self.assertEqual(
+            res_skew["strategies"]["paired_arb"]["outcomes"], {"pair_skew_rejected": 1}
+        )

@@ -182,7 +182,7 @@ def _dip_db(db, now):
         if row["exit_or_settlement_pnl"] is not None:
             try: pnl += float(row["exit_or_settlement_pnl"])
             except (ValueError, TypeError): pass
-    cash = drawdown = None
+    cash = drawdown = net_loss = None
     if _table(db, "dip_arb_runs"):
         run = db.execute("SELECT starting_cash,config_json FROM dip_arb_runs ORDER BY id DESC LIMIT 1").fetchone()
         if run:
@@ -195,10 +195,13 @@ def _dip_db(db, now):
                         cash = float(details["cash_after"])
                         break
                 except (ValueError, TypeError, json.JSONDecodeError): pass
-            drawdown = max(0.0, -pnl)
+            drawdown = None
+            net_loss = max(0.0, -pnl)
     return {"recent_events": len(rows), "leg_status_counts": statuses,
             "stop_outs": sum(v for k, v in statuses.items() if "STOP_OUT" in k),
             "virtual_cash": cash, "realized_pnl": round(pnl, 6), "max_drawdown": drawdown,
+            "net_loss_from_start": net_loss,
+            "drawdown_basis": "net_loss_from_start_only_not_peak_to_trough",
             "latest_event": newest, "freshness": _freshness(_utc_epoch(newest), now)}
 
 
@@ -293,8 +296,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 query=dict(parse_qsl(self.path.partition("?")[2]))
                 body=json.dumps(performance(self.databases,query,self.stale_after),allow_nan=False).encode()
                 self.send_response(200)
-            except ValueError:
-                body=b'{"error":"invalid range or data"}'
+            except (ValueError, OSError):
+                body=b'{"error":"invalid range, settings, or data"}'
                 self.send_response(400)
             self.send_header("Content-Type","application/json; charset=utf-8")
             self.send_header("Cache-Control","no-store")

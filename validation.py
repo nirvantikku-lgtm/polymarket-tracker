@@ -4,8 +4,9 @@ import random
 
 MIN_TRAIN=50
 MIN_TEST=30
+LOG_LOSS_EPS=1e-6
 
-def _clip(x): return max(1e-6,min(1-1e-6,x))
+def _clip(x): return max(LOG_LOSS_EPS,min(1-LOG_LOSS_EPS,x))
 
 def metrics(rows,alpha=1.0):
     if not rows: return {"n":0,"brier":None,"log_loss":None,"baseline_brier":None,"brier_skill":None}

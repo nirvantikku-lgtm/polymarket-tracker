@@ -2,6 +2,11 @@
 
 
 def migrate(db):
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS ledger_migrations(version INTEGER PRIMARY KEY)"
+    )
+    if db.execute("SELECT 1 FROM ledger_migrations WHERE version=17").fetchone():
+        return
     db.executescript("""
     BEGIN IMMEDIATE;
     CREATE TABLE IF NOT EXISTS ledger_migrations(version INTEGER PRIMARY KEY);

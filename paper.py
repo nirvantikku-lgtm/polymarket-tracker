@@ -2,7 +2,7 @@
 from core.config import settings
 from core.database import migrate
 from execution.checks import check
-from execution.settlements import resolve
+from execution.settlements import MALFORMED_ERRORS, resolve_batch
 import csv
 import json
 import sqlite3
@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from decimal import Decimal as D, ROUND_DOWN
 from pathlib import Path
+from urllib.parse import quote
 from lab_profiles import FLOORS
 from research import (MODEL_VERSION, HORIZONS, audit_market, canonical, decimal,
     epoch, fee_assumption, fingerprint, grid_price, iso, liquidation,
@@ -55,7 +56,20 @@ CREATE INDEX IF NOT EXISTS forecast_pending ON shadow_forecasts(payout,checked_a
 
 
 class Ledger:
-    def __init__(self, path):
+    def __init__(self, path, read_only=False):
+        self.read_only = bool(read_only)
+        self._settle_retries = {}
+        if self.read_only:
+            resolved = Path(path).expanduser().resolve()
+            if not resolved.is_file():
+                raise FileNotFoundError(f"database not found: {resolved}")
+            self.limits = self.switch = None
+            uri = "file:" + quote(str(resolved), safe="/") + "?mode=ro"
+            self.db = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA query_only=ON")
+            self.db.execute("PRAGMA busy_timeout=10000")
+            return
         self.limits,self.switch,_,_=settings()
         self.db=sqlite3.connect(path, timeout=10, isolation_level=None)
         self.db.row_factory=sqlite3.Row
@@ -182,15 +196,25 @@ class Ledger:
           WHERE payout IS NULL AND (checked_at IS NULL OR checked_at<?)
           AND (retry_at IS NULL OR retry_at<=?)
           ORDER BY COALESCE(checked_at,0),observed_at LIMIT 50""",(now-60,now))]
-        if not rows: return {"checked":0,"resolved":0,"error":None}
-        good,bad,errors=resolve(api,rows)
+        if not rows:
+            return {"checked":0,"resolved":0,"error":None,"deferred":0,"malformed":0,"transient":0,"unvisited":0}
+        good,malformed,transient,unvisited,errors=resolve_batch(api,rows)
         resolved=0
         with self.tx():
-            for row in bad:
+            # Unvisited rows (call budget exhausted) are left untouched so healthy
+            # tokens are never penalized or delayed behind unrelated failures.
+            for row in malformed:
                 key=(row["strategy"],row["event_id"])
                 self.db.execute("UPDATE shadow_forecasts SET checked_at=? WHERE strategy=? AND event_id=?",(now,*key))
                 self.db.execute("INSERT OR REPLACE INTO forecast_retries VALUES(?,?,?,?)",
                     (*key,row["failures"]+1,now+min(3600,60*2**min(6,row["failures"]))))
+            for row in transient:
+                key=(row["strategy"],row["event_id"])
+                self.db.execute("UPDATE shadow_forecasts SET checked_at=? WHERE strategy=? AND event_id=?",(now,*key))
+                # Transient transport/5xx failures wait 60s without inflating permanent
+                # malformed-row exponential backoff.
+                self.db.execute("INSERT OR REPLACE INTO forecast_retries VALUES(?,?,?,?)",
+                    (*key,row["failures"],now+60))
             for row,p in good:
                 self.db.execute("DELETE FROM forecast_retries WHERE strategy=? AND event_id=?",(row["strategy"],row["event_id"]))
                 self.db.execute("UPDATE shadow_forecasts SET checked_at=? WHERE strategy=? AND event_id=?",(now,row["strategy"],row["event_id"]))
@@ -200,7 +224,9 @@ class Ledger:
                     resolved+=self.db.execute("""UPDATE shadow_forecasts SET verified_at=?,payout=?,settlement=?
                        WHERE strategy=? AND event_id=? AND payout IS NULL""",
                        (now,str(y),canonical(p),row["strategy"],row["event_id"])).rowcount
-        return {"checked":len(good),"resolved":resolved,"error":errors[0] if errors else None,"deferred":len(bad)}
+        return {"checked":len(good),"resolved":resolved,"error":errors[0] if errors else None,
+                "deferred":len(malformed)+len(transient),"malformed":len(malformed),
+                "transient":len(transient),"unvisited":len(unvisited)}
 
     def forecast_report(self):
         from validation import prospective_report
@@ -330,11 +356,16 @@ class Ledger:
 
     def settle(self,api,now=None):
         now=time.time() if now is None else now
-        result={"settled":0,"unresolved":0,"errors":[]}
+        result={"settled":0,"unresolved":0,"deferred":0,"errors":[]}
         for row in self.rows():
             if row["status"]!="filled": continue
+            retry=self._settle_retries.get(row["id"])
+            if retry and retry[1]>now:
+                result["deferred"]+=1
+                continue
             try:
                 resolved=api.final_payout(row["asset_id"],row["condition_id"],row["outcome"])
+                self._settle_retries.pop(row["id"],None)
                 if resolved is None:
                     result["unresolved"]+=1
                     continue
@@ -345,7 +376,16 @@ class Ledger:
                         (str(payout),now,canonical(resolved),row["id"]))
                 result["settled"]+=cur.rowcount
             except Exception as exc:
-                result["errors"].append({"id":row["id"],"reason":str(exc)})
+                failures=retry[0] if retry else 0
+                if isinstance(exc,MALFORMED_ERRORS):
+                    failures+=1
+                    backoff=min(3600,60*2**min(6,failures-1))
+                    kind="malformed"
+                else:
+                    backoff=60
+                    kind="transient"
+                self._settle_retries[row["id"]]=(failures,now+backoff)
+                result["errors"].append({"id":row["id"],"kind":kind,"reason":str(exc)})
         return result
 
     def sample(self,api,clock=time.time):

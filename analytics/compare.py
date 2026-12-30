@@ -4,18 +4,22 @@ import argparse
 from typing import TypedDict
 import json
 from collections import defaultdict, Counter
-from decimal import Decimal as D
+from decimal import Decimal as D, ROUND_CEILING, ROUND_DOWN
 from arb_lab import exact_fill
 from data.snapshots import load, evidence
-from research import levels, decimal
+from research import decimal, fee_unit, levels
 from replay import later_quote
 from strategies.signals import decisions
 from strategy_audit import _bootstrap_event_roi
+
+SHARE_STEP = D("0.01")
+MAX_PAIR_SKEW_SECONDS = 2.0
 
 
 class ReplayResult(TypedDict, total=False):
     status: str
     cost: float
+    shares: float
     pnl: float
     entered: float
     exited: float
@@ -23,22 +27,62 @@ class ReplayResult(TypedDict, total=False):
     settled: bool
 
 
-def leg(rows, a, fee, latency, horizon) -> ReplayResult:
+def _resolve_fee_model(fee_bps=100, fee_model=None):
+    if fee_model is not None:
+        if not isinstance(fee_model, dict) or fee_model.get("kind") not in ("flat", "curve"):
+            raise ValueError("fee_model must specify kind 'flat' or 'curve'")
+        # Validate rate bounds via shared research helper.
+        fee_unit(D("0.5"), fee_model)
+        return {"kind": fee_model["kind"], "rate": str(decimal(fee_model["rate"]))}
+    if not (0 <= fee_bps <= 1000):
+        raise ValueError("invalid assumptions")
+    return {"kind": "flat", "rate": str(D(fee_bps) / 10000)}
+
+
+def _target_shares(ask_ref, shares, min_shares, min_notional):
+    min_s = decimal(min_shares)
+    min_n = decimal(min_notional)
+    if min_s <= 0 or min_n < 0:
+        raise ValueError("invalid minimum order constraints")
+    if shares is not None:
+        qty = decimal(shares).quantize(SHARE_STEP, rounding=ROUND_DOWN)
+        if qty <= 0:
+            raise ValueError("invalid share size")
+        return qty, min_s, min_n
+    ask = decimal(ask_ref)
+    if not 0 < ask < 1:
+        raise ValueError("invalid reference ask")
+    needed = (min_n / ask / SHARE_STEP).to_integral_value(rounding=ROUND_CEILING) * SHARE_STEP
+    return max(min_s, needed), min_s, min_n
+
+
+def leg(rows, a, fee, latency, horizon, shares=5, min_shares=5, min_notional=5) -> ReplayResult:
     entry = later_quote(rows, a, a["sampled_at"] + latency, 10)
     if entry is None:
         return {"status": "entry_missing"}
     try:
         buy = exact_fill(
-            levels(json.loads(entry["raw_book"]), "asks"), 5, fee, decimal(a["ask"]) + D(".01")
+            levels(json.loads(entry["raw_book"]), "asks"),
+            shares,
+            fee,
+            decimal(a["ask"]) + D(".01"),
         )
     except ValueError:
         return {"status": "entry_rejected"}
-    result: ReplayResult = {"cost": float(buy["cash"]), "entered": entry["sampled_at"]}
+    if decimal(buy["shares"]) < decimal(min_shares):
+        return {"status": "entry_below_min_shares"}
+    if decimal(buy["notional"]) < decimal(min_notional):
+        return {"status": "entry_below_min_notional"}
+    result: ReplayResult = {
+        "cost": float(buy["cash"]),
+        "shares": float(buy["shares"]),
+        "entered": entry["sampled_at"],
+    }
     exit_row = later_quote(rows, entry, entry["sampled_at"] + horizon, 15)
     if exit_row is None:
         return {**result, "status": "exit_missing"}
     try:
-        sell = exact_fill(levels(json.loads(exit_row["raw_book"]), "bids"), 5, fee, D(0), False)
+        sell = exact_fill(levels(json.loads(exit_row["raw_book"]), "bids"), shares, fee, D(0), False)
     except ValueError:
         return {**result, "status": "exit_rejected"}
     return {
@@ -49,10 +93,24 @@ def leg(rows, a, fee, latency, horizon) -> ReplayResult:
     }
 
 
-def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
-    if not (0 <= fee_bps <= 1000 and 1 <= latency <= 60 and 5 <= horizon <= 3600):
+def compare(
+    rows,
+    pairs,
+    signals,
+    fee_bps=100,
+    latency=5,
+    horizon=15,
+    *,
+    shares=None,
+    min_shares=5,
+    min_notional=5,
+    fee_model=None,
+):
+    if not (1 <= latency <= 60 and 5 <= horizon <= 3600):
         raise ValueError("invalid assumptions")
-    fee = {"kind": "flat", "rate": str(D(fee_bps) / 10000)}
+    fee = _resolve_fee_model(fee_bps, fee_model)
+    min_s = decimal(min_shares)
+    min_n = decimal(min_notional)
     books = defaultdict(list)
     by_time = {}
     for r in sorted(rows, key=lambda r: (r["sampled_at"], r["id"])):
@@ -74,11 +132,17 @@ def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
         other = by_time.get((pairs.get(asset), a["sampled_at"]))
         if other and (other["condition_id"] != a["condition_id"] or other["event_id"] != event):
             other = None
-        flags = decisions(a, first, other, signals)
-        trade = leg(quotes, a, fee, latency, horizon)
+        pair_skew_bad = (
+            other is not None and abs(a["source_at"] - other["source_at"]) > MAX_PAIR_SKEW_SECONDS
+        )
+        flags = decisions(a, first, None if pair_skew_bad else other, signals)
+        qty_a, _, _ = _target_shares(a["ask"], shares, min_s, min_n)
+        trade = leg(quotes, a, fee, latency, horizon, qty_a, min_s, min_n)
         for name, flag in flags.items():
             result: ReplayResult
-            if flag is None:
+            if name == "paired_arb" and pair_skew_bad:
+                result = {"status": "pair_skew_rejected"}
+            elif flag is None:
                 result = {"status": "missing_signal"}
             elif not flag:
                 result = {"status": "abstained"}
@@ -86,17 +150,25 @@ def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
                 result = trade
             else:
                 assert other is not None
-                second = leg(books[other["asset_id"]], other, fee, latency, horizon)
+                pair_qty = qty_a
+                second = leg(
+                    books[other["asset_id"]], other, fee, latency, horizon, pair_qty, min_s, min_n
+                )
                 if not trade.get("entered") or trade.get("entered") != second.get("entered"):
                     result = {"status": "pair_entry_unmatched"}
                 else:
                     cost = trade["cost"] + second["cost"]
-                    if cost >= 5:
+                    if cost >= float(pair_qty):
                         result = {"status": "no_net_edge"}
                     elif not trade.get("exited") or trade.get("exited") != second.get("exited"):
                         result = dict(status="pair_exit_unmatched", cost=cost)
                     else:
-                        result = dict(status="closed", cost=cost, pnl=trade["pnl"] + second["pnl"])
+                        result = dict(
+                            status="closed",
+                            cost=cost,
+                            shares=float(pair_qty),
+                            pnl=trade["pnl"] + second["pnl"],
+                        )
             results[name].append(
                 {**result, "event_id": event, "settled": result["status"] == "closed"}
             )
@@ -132,10 +204,14 @@ def compare(rows, pairs, signals, fee_bps=100, latency=5, horizon=15):
         events=len(seen),
         skipped=dict(skipped),
         strategies=output,
-        fee_bps=fee_bps,
+        fee_bps=fee_bps if fee["kind"] == "flat" else None,
+        fee_model=fee,
+        fee_mode=fee["kind"],
         latency=latency,
         horizon=horizon,
-        shares_per_leg=5,
+        shares_per_leg=float(shares) if shares is not None else "auto_min_order",
+        min_shares=float(min_s),
+        min_notional=float(min_n),
         mode="DISPLAYED_DEPTH_REPLAY_ONLY",
     )
 
@@ -146,16 +222,35 @@ def main():
     p.add_argument("--run", type=int)
     p.add_argument("--evidence")
     p.add_argument("--fee-bps", type=int, default=100)
+    p.add_argument("--fee-mode", choices=["flat", "curve"], default="flat")
+    p.add_argument("--fee-rate", type=str, help="curve taker fee rate (required for --fee-mode curve)")
+    p.add_argument("--shares", type=float, help="fixed shares per leg; omit for minimum-order-aware sizing")
+    p.add_argument("--min-shares", type=float, default=5)
+    p.add_argument("--min-notional", type=float, default=5)
     p.add_argument("--latency", type=int, default=5)
     p.add_argument("--horizon", type=int, default=15)
     args = p.parse_args()
+    fee_model = None
+    if args.fee_mode == "curve":
+        if args.fee_rate is None:
+            p.error("--fee-rate is required when --fee-mode curve")
+        fee_model = {"kind": "curve", "rate": args.fee_rate}
     run, rows, pairs = load(args.db, args.run)
     print(
         json.dumps(
             dict(
                 run=run,
                 **compare(
-                    rows, pairs, evidence(args.evidence), args.fee_bps, args.latency, args.horizon
+                    rows,
+                    pairs,
+                    evidence(args.evidence),
+                    args.fee_bps,
+                    args.latency,
+                    args.horizon,
+                    shares=args.shares,
+                    min_shares=args.min_shares,
+                    min_notional=args.min_notional,
+                    fee_model=fee_model,
                 ),
             ),
             indent=2,
